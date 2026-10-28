@@ -1,0 +1,21 @@
+name: macOS validation
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test readers, history, and annotations
+        run: bash Scripts/test.sh
+      - name: Build release
+        run: bash Scripts/build-app.sh release
+      - name: Verify distribution archive
+        run: bash Scripts/verify-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Viewer-macOS-development
+          path: |
+            build/Viewer.zip
+            build/Viewer.zip.sha256
