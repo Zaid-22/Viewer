@@ -6,18 +6,20 @@ enum HomeDocumentFilter: String, CaseIterable, Identifiable {
     case all = "All", pdf = "PDF", markdown = "Markdown", word = "Word", pinned = "Pinned"
     var id: String { rawValue }
 
+    func matches(_ item: RecentDocument) -> Bool {
+        switch self {
+        case .all: true
+        case .pdf: item.kind == .pdf
+        case .markdown: item.kind == .markdown
+        case .word: item.kind == .word
+        case .pinned: item.pinned
+        }
+    }
+
     static func documents(_ items: [RecentDocument], query: String, filter: Self, sort: HomeDocumentSort) -> [RecentDocument] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return items.filter { item in
-            let matches: Bool
-            switch filter {
-            case .all: matches = true
-            case .pdf: matches = item.kind == .pdf
-            case .markdown: matches = item.kind == .markdown
-            case .word: matches = item.kind == .word
-            case .pinned: matches = item.pinned
-            }
-            return matches && (query.isEmpty || item.name.localizedStandardContains(query)
+            filter.matches(item) && (query.isEmpty || item.name.localizedStandardContains(query)
                 || item.folder.localizedStandardContains(query))
         }.sorted { a, b in
             if sort == .name {

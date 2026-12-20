@@ -48,22 +48,44 @@ struct AnnotationToolbar: View {
         Divider()
     }
 
+    private func tool(_ tool: AnnotationTool, symbol: String) -> some View {
+        let selected = reader.annotationTool == tool
+        return Button { reader.annotationTool = tool } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 16, weight: .medium))
+                .frame(width: 36, height: 30)
+                .background(selected ? Color.accentColor.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .foregroundStyle(selected ? Color.accentColor : .primary)
+                .contentShape(Rectangle())
+        }
+        .help(tool == .select ? "Select text" : tool.rawValue)
+        .accessibilityLabel(tool.rawValue)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
     private var tools: some View {
-        Picker("Annotation Tool", selection: $reader.annotationTool) {
-            Image(systemName: "cursorarrow").tag(AnnotationTool.select).help("Select text").accessibilityLabel("Select")
-            Image(systemName: "pencil.tip").tag(AnnotationTool.pen).help("Pen").accessibilityLabel("Pen")
-            Image(systemName: "highlighter").tag(AnnotationTool.marker).help("Marker").accessibilityLabel("Marker")
-            Image(systemName: "eraser").tag(AnnotationTool.eraser).help("Eraser").accessibilityLabel("Eraser")
-        }.pickerStyle(.segmented).labelsHidden().frame(width: 168).disabled(!reader.allowsAnnotations)
+        HStack(spacing: 3) {
+            tool(.select, symbol: "cursorarrow")
+            tool(.pen, symbol: "pencil")
+            tool(.marker, symbol: "highlighter")
+            tool(.eraser, symbol: "eraser")
+        }.buttonStyle(.plain).disabled(!reader.allowsAnnotations)
     }
 
     private var width: some View {
-        Picker("Stroke Width", selection: $reader.strokeWidth) {
-            Text("Fine").tag(1.5)
-            Text("Medium").tag(2.5)
-            Text("Bold").tag(4.0)
-            Text("Thick").tag(6.0)
-        }.frame(width: 91).labelsHidden().help("Stroke width").disabled(!reader.allowsAnnotations || reader.annotationTool == .eraser)
+        HStack(spacing: 0) {
+            ForEach([("Fine", 1.5), ("Medium", 2.5), ("Bold", 4.0), ("Thick", 6.0)], id: \.0) { name, size in
+                let selected = reader.strokeWidth == size
+                Button { reader.strokeWidth = size } label: {
+                    Capsule().frame(width: 16, height: size)
+                        .frame(width: 24, height: 28)
+                        .background(selected ? Color.accentColor.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }
+                .help("\(name) stroke").accessibilityLabel("\(name) stroke")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }.buttonStyle(.plain).disabled(!reader.allowsAnnotations || reader.annotationTool == .eraser)
     }
 
     private var actions: some View {
@@ -72,21 +94,21 @@ struct AnnotationToolbar: View {
                 if !reader.highlightSelection() {
                     workspace.alert = "Select PDF text first. For scans, use the marker to draw a highlight."
                 }
-            } label: { Image(systemName: "textformat.abc") }
+            } label: { Image(systemName: "character.cursor.ibeam") }
                 .help("Highlight Selected Text").accessibilityLabel("Highlight Selected Text").disabled(!reader.allowsAnnotations)
             Divider().frame(height: 18)
             Button(action: reader.undoAnnotation) { Image(systemName: "arrow.uturn.backward") }
                 .disabled(!reader.canUndoAnnotation).help("Undo Annotation (⌘Z)").accessibilityLabel("Undo Annotation")
             Button(action: reader.redoAnnotation) { Image(systemName: "arrow.uturn.forward") }
                 .disabled(!reader.canRedoAnnotation).help("Redo Annotation (⇧⌘Z)").accessibilityLabel("Redo Annotation")
-            Button { workspace.saveOriginal() } label: { Label("Save", systemImage: "square.and.arrow.down") }
-                .disabled(!reader.canSaveOriginal).help("Save changes to the original PDF (⌘S)")
+            Button { workspace.saveOriginal() } label: { Image(systemName: "square.and.arrow.down") }
+                .disabled(!reader.canSaveOriginal).help("Save changes to the original PDF (⌘S)").accessibilityLabel("Save")
             Menu {
                 Button("Save Annotated Copy…") { workspace.saveAnnotatedCopy() }
             } label: { Image(systemName: "ellipsis.circle") }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("More save options")
                 .accessibilityLabel("More save options").disabled(!reader.allowsAnnotations)
-        }.buttonStyle(.borderless).fixedSize()
+        }.font(.system(size: 15)).buttonStyle(.borderless).fixedSize()
     }
 
     private var swatches: some View {
