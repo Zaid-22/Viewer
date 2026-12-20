@@ -1,20 +1,121 @@
 import AppKit
 import PDFKit
+import CoreImage
+import QuartzCore
+
+/// Compositor-only filters: the PDF, annotations, search, and export data are untouched.
+enum PDFPageDisplay {
+    static func darkFilters() -> [CIFilter] {
+        guard let invert = CIFilter(name: "CIColorInvert"),
+              let hue = CIFilter(name: "CIHueAdjust"),
+              let contrast = CIFilter(name: "CIColorControls") else { return [] }
+        // Recover approximate hues after inversion, then soften white text and black paper.
+        hue.setValue(Double.pi, forKey: kCIInputAngleKey)
+        contrast.setValue(0.88, forKey: kCIInputContrastKey)
+        contrast.setValue(-0.02, forKey: kCIInputBrightnessKey)
+        return [invert, hue, contrast]
+    }
+}
 
 enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen", marker = "Marker", eraser = "Eraser" }
 
-/// A transient overlay keeps pointer tracking out of PDFKit's annotation/tile machinery.
-@MainActor private final class InkPreviewView: NSView {
-    let path = NSBezierPath()
+/// The preview and PDF use the same midpoint curves, including the exact final endpoint.
+/// Only the short live tail changes as samples arrive; completed segments stay fixed.
+@MainActor final class SmoothInkPath {
+    private let committed = NSBezierPath()
+    private var last: NSPoint?
+    private var count = 0
+
+    func append(_ point: NSPoint, newSegment: Bool = false) {
+        if newSegment { finishSegment(); last = nil; count = 0 }
+        guard let previous = last else {
+            committed.move(to: point); last = point; count = 1; return
+        }
+        let midpoint = NSPoint(x: (previous.x + point.x) / 2, y: (previous.y + point.y) / 2)
+        let start = committed.currentPoint
+        committed.curve(to: midpoint,
+            controlPoint1: NSPoint(x: start.x + (previous.x - start.x) * 2 / 3, y: start.y + (previous.y - start.y) * 2 / 3),
+            controlPoint2: NSPoint(x: midpoint.x + (previous.x - midpoint.x) * 2 / 3, y: midpoint.y + (previous.y - midpoint.y) * 2 / 3))
+        last = point; count += 1
+    }
+
+    private func finishSegment() {
+        guard let last else { return }
+        committed.line(to: count == 1 ? NSPoint(x: last.x + 0.01, y: last.y) : last)
+    }
+
+    var path: NSBezierPath {
+        let result = committed.copy() as! NSBezierPath
+        if let last { result.line(to: count == 1 ? NSPoint(x: last.x + 0.01, y: last.y) : last) }
+        result.lineCapStyle = .round; result.lineJoinStyle = .round
+        return result
+    }
+}
+
+/// AppKit owns the plain backing layer; ink lives in a separate vector sublayer.
+/// Publish paths directly during input rather than waiting for NSView's redraw cycle.
+@MainActor final class InkPreviewView: NSView {
+    let geometry = SmoothInkPath()
+    let strokeLayer = CAShapeLayer()
+    var lineWidth: CGFloat = 2.5
     var color = NSColor.systemBlue
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        renderStroke()
+    }
+    required init?(coder: NSCoder) { fatalError("InkPreviewView is created programmatically") }
+    override var wantsUpdateLayer: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override func draw(_ dirtyRect: NSRect) {
-        color.setStroke()
-        path.stroke()
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        renderStroke()
+    }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        renderStroke()
+    }
+    override func layout() {
+        super.layout()
+        renderStroke()
+    }
+    override func updateLayer() { renderStroke() }
+    func renderStroke() {
+        guard let layer else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        layer.shouldRasterize = false
+        if strokeLayer.superlayer !== layer { layer.addSublayer(strokeLayer) }
+        // Keep vector ink out of AppKit's backing-store contents and draw it at the
+        // final display resolution. Coordinates and widths are always view points.
+        strokeLayer.frame = bounds
+        strokeLayer.contentsScale = scale
+        strokeLayer.rasterizationScale = scale
+        strokeLayer.shouldRasterize = false
+        strokeLayer.fillColor = nil
+        strokeLayer.strokeColor = color.cgColor
+        strokeLayer.lineWidth = lineWidth
+        strokeLayer.lineCap = .round; strokeLayer.lineJoin = .round
+        strokeLayer.path = geometry.path.cgPath
+        CATransaction.commit()
     }
 }
 
 @MainActor final class AnnotationPDFView: PDFView {
+    private(set) var darkPages = false
+    func setDarkPages(_ enabled: Bool) {
+        guard darkPages != enabled else { return }
+        cancelStroke()
+        darkPages = enabled
+        // Filter the full reader subtree, including its live ink overlay, so lifting the
+        // pen never switches between unfiltered preview ink and filtered committed ink.
+        wantsLayer = true
+        contentFilters = enabled ? PDFPageDisplay.darkFilters() : []
+        backgroundColor = enabled ? .white : .windowBackgroundColor
+        needsDisplay = true
+    }
+
     var tool: AnnotationTool = .select {
         didSet { if oldValue != tool { cancelStroke(); window?.invalidateCursorRects(for: self) } }
     }
@@ -28,12 +129,52 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
     private var strokePage: PDFPage?
     private var paths: [[NSPoint]] = []
     private var preview: InkPreviewView?
+    private struct InkHandoff {
+        let page: PDFPage
+        let overlay: InkPreviewView
+        var unpainted: [CGRect]
+    }
+    private var handoffs: [UUID: InkHandoff] = [:]
     private var startsNewPath = false
     private var activeColor = NSColor.systemBlue
     private var activeWidth: CGFloat = 2.5
     private var erased: [(PDFPage, PDFAnnotation)] = []
     private var lastErasePoint: NSPoint?
     override func layout() { super.layout(); onLayout?() }
+    override func drawPagePost(_ page: PDFPage, to context: CGContext) {
+        super.drawPagePost(page, to: context)
+        // A page draw is the acknowledgement, not mouse-up or an arbitrary timer.
+        // Capture only these strokes so an older render cannot remove a newer preview.
+        let completed = inkRendered(on: page, in: context.boundingBoxOfClipPath)
+        guard !completed.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in self?.finishInkHandoff(completed) }
+    }
+    func inkRendered(on page: PDFPage, in clip: CGRect) -> [UUID] {
+        var completed: [UUID] = []
+        for id in Array(handoffs.keys) {
+            guard var handoff = handoffs[id], handoff.page === page else { continue }
+            // PDFKit can render a page in tiles. One tile must not retire the whole stroke.
+            handoff.unpainted = handoff.unpainted.flatMap { Self.subtract(clip, from: $0) }
+            handoffs[id] = handoff
+            if handoff.unpainted.isEmpty { completed.append(id) }
+        }
+        return completed
+    }
+    func finishInkHandoff(_ completed: [UUID]) {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        for id in completed { handoffs.removeValue(forKey: id)?.overlay.removeFromSuperview() }
+        CATransaction.commit()
+    }
+    private static func subtract(_ painted: CGRect, from rect: CGRect) -> [CGRect] {
+        let overlap = rect.intersection(painted)
+        guard !overlap.isNull, !overlap.isEmpty else { return [rect] }
+        return [
+            CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: overlap.minY - rect.minY),
+            CGRect(x: rect.minX, y: overlap.maxY, width: rect.width, height: rect.maxY - overlap.maxY),
+            CGRect(x: rect.minX, y: overlap.minY, width: overlap.minX - rect.minX, height: overlap.height),
+            CGRect(x: overlap.maxX, y: overlap.minY, width: rect.maxX - overlap.maxX, height: overlap.height)
+        ].filter { !$0.isEmpty }
+    }
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow !== window { cancelStroke() }
         super.viewWillMove(toWindow: newWindow)
@@ -58,20 +199,21 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
     }
     override func mouseDown(with event: NSEvent) {
         guard tool != .select else { super.mouseDown(with: event); return }
-        cancelStroke()
+        cancelStroke(keepingHandoffs: true)
         guard document?.allowsCommenting == true, document?.isLocked == false else { return }
         let location = convert(event.locationInWindow, from: nil)
         guard let page = page(for: location, nearest: false), strokeWidth.isFinite, strokeWidth > 0 else { return }
         window?.makeFirstResponder(self)
         strokePage = page
         if tool == .eraser { erase(at: location); return }
-        activeColor = tool == .marker ? markerColor.withAlphaComponent(0.3) : inkColor
+        // Resolve dynamic system colors once so the saved stroke has the preview's exact color.
+        let selectedColor = tool == .marker ? markerColor : inkColor
+        activeColor = (selectedColor.usingColorSpace(.sRGB) ?? selectedColor).withAlphaComponent(tool == .marker ? 0.3 : 1)
         activeWidth = tool == .marker ? strokeWidth * 6 : strokeWidth
         let overlay = InkPreviewView(frame: bounds)
         overlay.autoresizingMask = [.width, .height]
         overlay.color = activeColor
-        overlay.path.lineWidth = activeWidth * scaleFactor
-        overlay.path.lineCapStyle = .round; overlay.path.lineJoinStyle = .round
+        overlay.lineWidth = activeWidth * scaleFactor
         addSubview(overlay, positioned: .above, relativeTo: nil)
         preview = overlay
         appendPoint(convert(location, to: page), final: true)
@@ -96,8 +238,20 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
         // Mouse-up may be the only event after mouse-down, or extend the final drag sample.
         appendPoint(convert(convert(event.locationInWindow, from: nil), to: page), final: true)
         let annotation = Self.ink(paths: paths, color: activeColor, width: activeWidth)
-        cancelStroke()
-        if let annotation { page.addAnnotation(annotation); onStroke?(page, annotation) }
+        // Keep the exact live layer until this PDFView draws the updated page. Forcing
+        // displayIfNeeded here blocks pointer events and still cannot flush PDFKit's tiles.
+        if let annotation, let preview {
+            preview.renderStroke() // Include the mouse-up endpoint even before the next frame.
+            let inkBounds = preview.geometry.path.bounds.insetBy(dx: -preview.lineWidth, dy: -preview.lineWidth)
+            let visibleInk = convert(inkBounds, from: preview).intersection(visibleRect)
+            handoffs[UUID()] = InkHandoff(page: page, overlay: preview, unpainted: visibleInk.isEmpty ? [] : [visibleInk])
+            self.preview = nil
+            cancelStroke(keepingHandoffs: true)
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            page.addAnnotation(annotation)
+            CATransaction.commit()
+            onStroke?(page, annotation)
+        } else { cancelStroke() }
     }
     private func appendPoint(_ point: NSPoint, final: Bool = false) {
         guard let page = strokePage, let preview else { return }
@@ -107,29 +261,24 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
         let last = startsNewPath ? nil : paths.last?.last
         if let last {
             let distance = hypot(point.x - last.x, point.y - last.y)
-            if distance < (final ? 0.001 : max(0.6, 1 / max(scaleFactor, 0.1))) { return }
+            if distance < (final ? 0.001 : 0.5 / max(scaleFactor, 0.1)) { return }
         }
         let position = preview.convert(convert(point, from: page), from: self)
-        if last == nil {
-            paths.append([point]); preview.path.move(to: position)
-            // A tiny round-capped segment makes a click visible as a dot in both preview and export.
-            preview.path.line(to: NSPoint(x: position.x + 0.01 * scaleFactor, y: position.y))
-            preview.path.move(to: position)
-        } else {
-            paths[paths.count - 1].append(point); preview.path.line(to: position)
-        }
+        preview.geometry.append(position, newSegment: last == nil)
+        if last == nil { paths.append([point]) }
+        else { paths[paths.count - 1].append(point) }
         startsNewPath = false
-        let previous = last.map { preview.convert(convert($0, from: page), from: self) } ?? position
-        let dirty = NSRect(x: min(previous.x, position.x), y: min(previous.y, position.y),
-                           width: abs(previous.x - position.x), height: abs(previous.y - position.y))
-            .insetBy(dx: -preview.path.lineWidth - 2, dy: -preview.path.lineWidth - 2)
-        preview.setNeedsDisplay(dirty)
+        preview.renderStroke()
     }
     override func cancelOperation(_ sender: Any?) { cancelStroke(); tool = .select; onCancelTool?() }
-    func cancelStroke() {
+    func cancelStroke(keepingHandoffs: Bool = false) {
         // An interrupted eraser gesture is rolled back, just like an unfinished pen stroke.
         erased.forEach { $0.0.addAnnotation($0.1) }; erased = []; lastErasePoint = nil
         preview?.removeFromSuperview(); preview = nil; strokePage = nil; paths = []; startsNewPath = false
+        if !keepingHandoffs {
+            handoffs.values.forEach { $0.overlay.removeFromSuperview() }
+            handoffs.removeAll()
+        }
     }
     private func erase(at location: NSPoint) {
         guard document?.allowsCommenting == true, document?.isLocked == false else { return }
@@ -191,13 +340,9 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
         annotation.color = color
         let border = PDFBorder(); border.lineWidth = width; annotation.border = border
         for points in paths where !points.isEmpty {
-            let path = NSBezierPath()
-            let first = NSPoint(x: points[0].x - bounds.minX, y: points[0].y - bounds.minY)
-            path.move(to: first)
-            for p in points.dropFirst() { path.line(to: NSPoint(x: p.x - bounds.minX, y: p.y - bounds.minY)) }
-            if points.count == 1 { path.line(to: NSPoint(x: first.x + 0.01, y: first.y)) }
-            path.lineCapStyle = .round; path.lineJoinStyle = .round
-            annotation.add(path)
+            let geometry = SmoothInkPath()
+            for point in points { geometry.append(NSPoint(x: point.x - bounds.minX, y: point.y - bounds.minY)) }
+            annotation.add(geometry.path)
         }
         annotation.modificationDate = .now
         return annotation

@@ -15,6 +15,7 @@ enum RichTextRenderer {
         var headings: [Heading] = []
         var warnings = document.warnings
         for block in document.blocks {
+            if Task.isCancelled { break }
             let paragraph = NSMutableParagraphStyle()
             paragraph.paragraphSpacing = style.size * 0.75
             paragraph.lineSpacing = style.spacing

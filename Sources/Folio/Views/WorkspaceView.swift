@@ -7,7 +7,7 @@ struct WorkspaceView: View {
     @State private var dropTargeted = false
     var body: some View {
         VStack(spacing: 0) {
-            if !workspace.readingMode || workspace.showingHome { TabStrip(workspace: workspace); Divider() }
+            if (!workspace.readingMode || workspace.showingHome) && workspace.tabs.contains(where: { $0.url != nil }) { TabStrip(workspace: workspace); Divider() }
             HSplitView {
                 if workspace.sidebarVisible && !workspace.readingMode && !workspace.showingHome {
                     SidebarView(workspace: workspace, recents: workspace.recents)
@@ -28,20 +28,57 @@ struct WorkspaceView: View {
         .preferredColorScheme(preferences.colorScheme)
         .navigationTitle(workspace.showingHome || workspace.active?.url == nil ? "Viewer" : workspace.active?.title ?? "Viewer")
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button(action: workspace.home) { Image(systemName: "house") }.help("Home").accessibilityLabel("Home")
+            if !workspace.showingHome {
+                ToolbarItem(placement: .navigation) {
+                    Button(action: workspace.home) { Image(systemName: "house") }.help("Home").accessibilityLabel("Home")
+                }
+                ToolbarItem(placement: .navigation) {
+                    Button { workspace.sidebarVisible.toggle() } label: { Image(systemName: "sidebar.left") }
+                        .help("Toggle Sidebar (⌃⌘S)").accessibilityLabel("Toggle Sidebar")
+                        .disabled(workspace.readingMode)
+                }
+                ToolbarItem(placement: .navigation) {
+                    Button(action: workspace.openPanel) { Image(systemName: "folder") }.help("Open Document (⌘O)").accessibilityLabel("Open Document")
+                }
             }
-            ToolbarItem(placement: .navigation) {
-                Button { workspace.sidebarVisible.toggle() } label: { Image(systemName: "sidebar.left") }
-                    .help("Toggle Sidebar (⌃⌘S)").accessibilityLabel("Toggle Sidebar")
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Picker("Appearance", selection: $preferences.appearance) {
+                        Label("System", systemImage: "desktopcomputer").tag("system")
+                        Label("Light", systemImage: "sun.max").tag("light")
+                        Label("Dark", systemImage: "moon").tag("dark")
+                    }
+                    Divider()
+                    Toggle("Dark PDF pages", isOn: $preferences.pdfDarkPages)
+                        .help("Darken PDF pages on screen without changing the original or shared copies")
+                } label: {
+                    Image(systemName: preferences.appearance == "dark" ? "moon.fill" : preferences.appearance == "light" ? "sun.max" : "circle.lefthalf.filled")
+                }.help("App appearance and Dark PDF pages").accessibilityLabel("Appearance")
             }
-            ToolbarItem(placement: .navigation) {
-                Button(action: workspace.openPanel) { Image(systemName: "folder") }.help("Open Document (⌘O)").accessibilityLabel("Open Document")
+            if let session = workspace.reader {
+                if session.pdf?.allowsAnnotations == true {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(action: session.toggleMarkup) {
+                            Label(session.markupVisible ? "Hide Markup" : "Markup",
+                                  systemImage: session.markupVisible ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle")
+                            .foregroundStyle(session.markupVisible ? Color.accentColor : .primary)
+                        }.help("Show or hide Markup (⇧⌘M)")
+                    }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                QuickShareButton(enabled: workspace.canShareActive) { workspace.share(from: $0) }
+                    .frame(width: 36, height: 26)
+                    .disabled(!workspace.canShareActive)
             }
             ToolbarItem(placement: .primaryAction) {
                 Button(action: workspace.toggleReadingMode) {
                     Label(workspace.readingMode ? "Exit Reading Mode" : "Reading Mode", systemImage: workspace.readingMode ? "book.closed" : "book")
-                }.help("Reading Mode (⇧⌘R)").disabled(workspace.showingHome || workspace.active?.url == nil)
+                }.help("Reading Mode (⇧⌘R)").disabled(!session.canRead)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button(action: workspace.showSearch) { Image(systemName: "magnifyingglass") }
+                    .help("Find in Document (⌘F)").accessibilityLabel("Find in Document").disabled(!session.canRead)
+            }
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
@@ -50,13 +87,14 @@ struct WorkspaceView: View {
                     Button("Enter / Exit Full Screen") { NSApp.keyWindow?.toggleFullScreen(nil) }
                 } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }.help("Window Size").accessibilityLabel("Window Size")
             }
-            ToolbarItem(placement: .primaryAction) {
-                Button(action: workspace.showSearch) { Image(systemName: "magnifyingglass") }.help("Find in Document (⌘F)").accessibilityLabel("Find in Document").disabled(workspace.active?.url == nil)
-            }
         }
         .overlay {
             if dropTargeted {
-                RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor, lineWidth: 3).padding(8).allowsHitTesting(false)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14).fill(.regularMaterial)
+                    RoundedRectangle(cornerRadius: 14).strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [9, 6]))
+                    Label("Drop to open in Viewer", systemImage: "arrow.down.doc").font(.title2.weight(.semibold))
+                }.padding(10).allowsHitTesting(false)
             }
         }
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: $dropTargeted, perform: workspace.acceptDrop)
@@ -77,27 +115,48 @@ private struct TabStrip: View {
     @ObservedObject var workspace: Workspace
     var body: some View {
         HStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 2) {
-                    ForEach(workspace.tabs) { tab in
-                        HStack(spacing: 7) {
-                            Button { workspace.select(tab.id) } label: {
-                                Label(tab.title, systemImage: tab.kind?.icon ?? "doc")
-                                    .font(.system(size: 12)).lineLimit(1).frame(maxWidth: 180, alignment: .leading)
-                                    .padding(.leading, 10).padding(.vertical, 9).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                            Button { workspace.close(tab.id) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).padding(6) }
-                                .buttonStyle(.plain).help("Close \(tab.title)").accessibilityLabel("Close \(tab.title)")
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(workspace.tabs) { tab in
+                            DocumentTab(tab: tab, workspace: workspace, selected: workspace.selectedID == tab.id && (!workspace.showingHome || tab.url == nil))
+                                .id(tab.id)
                         }
-                        .foregroundStyle(workspace.selectedID == tab.id ? .primary : .secondary)
-                        .background(workspace.selectedID == tab.id ? Color(nsColor: .controlBackgroundColor) : .clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                        .accessibilityElement(children: .contain)
-                    }
-                }.padding(.horizontal, 7).padding(.vertical, 4)
+                    }.padding(.horizontal, 7).padding(.vertical, 4)
+                }
+                .onChange(of: workspace.selectedID, initial: true) { _, id in
+                    if let id { proxy.scrollTo(id) }
+                }
             }
             Button(action: workspace.newTab) { Image(systemName: "plus").padding(10) }.buttonStyle(.plain).help("New Tab (⌘T)").accessibilityLabel("New Tab")
         }
+    }
+}
+
+private struct DocumentTab: View {
+    @ObservedObject var tab: DocumentSession
+    let workspace: Workspace
+    let selected: Bool
+    var body: some View {
+        HStack(spacing: 3) {
+            Button { workspace.select(tab.id) } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: tab.kind?.icon ?? "books.vertical").foregroundStyle(tab.kind?.tint ?? Color.secondary)
+                    Text(tab.title).lineLimit(1).truncationMode(.middle)
+                    if tab.pdf?.hasUnsavedAnnotations == true {
+                        Circle().fill(Color.accentColor).frame(width: 7, height: 7).accessibilityLabel("Unsaved edits")
+                    }
+                }
+                .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                .frame(maxWidth: 186, alignment: .leading).padding(.leading, 10).padding(.vertical, 8).contentShape(Rectangle())
+            }.help(tab.url?.path ?? "Library").accessibilityAddTraits(selected ? .isSelected : [])
+            Button { workspace.close(tab.id) } label: {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).padding(7).contentShape(Rectangle())
+            }.help("Close \(tab.title)").accessibilityLabel("Close \(tab.title)")
+        }
+        .buttonStyle(.plain).foregroundStyle(selected ? .primary : .secondary)
+        .background(selected ? Color(nsColor: .controlBackgroundColor) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        .accessibilityElement(children: .contain)
     }
 }
 

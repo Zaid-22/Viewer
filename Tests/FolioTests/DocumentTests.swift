@@ -3,11 +3,565 @@ import XCTest
 #endif
 import AppKit
 import PDFKit
+import CoreImage
 #if !FOLIO_STANDALONE_TESTS
 @testable import Folio
 #endif
 
 final class DocumentTests: XCTestCase {
+
+    @MainActor func testMovedFileDoesNotReuseUnrelatedBookmark() throws {
+        let previous = fixture("Searchable.pdf")
+        let newPath = fixture("Outlined.pdf")
+        let access = FileBookmarks(create: { url in
+            guard url == previous else { throw ReaderError.permission }
+            return Data([1])
+        }, resolve: { _ in (previous, false) })
+        let history = RecentDocuments(defaults: UserDefaults(suiteName: "Moved.\(UUID())")!, bookmarks: access)
+        let id = try XCTUnwrap(history.record(previous, kind: .pdf))
+        let oldItem = try XCTUnwrap(history.item(id: id))
+        history.record(newPath, kind: .pdf, replacingID: id)
+        XCTAssertNil(history.item(id: id)?.bookmark)
+        XCTAssertEqual(try history.resolve(oldItem).standardizedFileURL.path, newPath.standardizedFileURL.path)
+        XCTAssertNotNil(history.storageError)
+    }
+
+    @MainActor func testPDFSearchIgnoresSupersededResults() async throws {
+        let pdf = try XCTUnwrap(PDFDocument(url: fixture("Searchable.pdf")))
+        let reader = PDFReaderController(document: pdf, continuous: false)
+        defer { reader.stop() }
+        let previous = try XCTUnwrap(pdf.findString("Searchable", withOptions: .caseInsensitive).first)
+        reader.search("Searchable")
+        reader.search("SEARCHABLE", matchCase: true)
+        reader.didMatchString(previous)
+        reader.documentDidEndDocumentFind(Notification(name: Notification.Name("CancelledSearch")))
+        XCTAssertTrue(reader.searching)
+        XCTAssertEqual(reader.matchCount, 0)
+        reader.search("")
+        try await Task.sleep(for: .milliseconds(280))
+        XCTAssertFalse(reader.searching)
+        XCTAssertEqual(reader.matchIndex, 0)
+        XCTAssertEqual(reader.matchCount, 0)
+    }
+
+    func testFolderSearchAndTextProgress() {
+        var item = RecentDocument(name: "Agenda.md", path: "/Work/Amman/Agenda.md", opened: .now, pinned: false, kind: .markdown)
+        item.textState = TextReadingState(character: 230, progress: 0.725)
+        XCTAssertEqual(item.readingProgressLabel, "73% read")
+        XCTAssertEqual(HomeDocumentFilter.documents([item], query: " AMMAN ", filter: .markdown, sort: .name).first?.id, item.id)
+        item.textState?.progress = 2
+        XCTAssertEqual(item.readingProgress, 1)
+        item.textState?.progress = -.infinity
+        XCTAssertNil(item.readingProgress)
+    }
+
+    func testCaseSensitiveTextSearch() {
+        let input = "Note note NOTE nôte"
+        XCTAssertEqual(TextReaderController.findRanges("note", in: input).count, 4)
+        XCTAssertEqual(TextReaderController.findRanges("note", in: input, matchCase: true).count, 2)
+        XCTAssertEqual(TextReaderController.findRanges("NOTE", in: input, matchCase: true), [NSRange(location: 10, length: 4)])
+    }
+
+    @MainActor func testTextHistorySurvivesRestartAndMove() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let defaults = UserDefaults(suiteName: "TextHistory.\(UUID())")!
+        let url = directory.appendingPathComponent("Text.store")
+        let history = RecentDocuments(defaults: defaults, storeURL: url)
+        let id = try XCTUnwrap(history.record(fixture("Welcome.md"), kind: .markdown))
+        let position = TextReadingState(character: 190, progress: 0.3)
+        history.update(id, textState: position)
+        history.record(fixture("Long-Technical.markdown"), kind: .markdown, replacingID: id)
+        let restored = RecentDocuments(defaults: defaults, storeURL: url)
+        XCTAssertEqual(restored.item(id: id)?.textState, position)
+        XCTAssertNil(restored.item(id: id)?.readingState)
+        restored.record(fixture("Searchable.pdf"), kind: .pdf, replacingID: id)
+        XCTAssertNil(restored.item(id: id)?.textState)
+    }
+
+    @MainActor func testTextReaderRestoresAtNarrowerWidth() throws {
+        let content = (0..<160).map { "Paragraph \($0) with some text that will wrap at smaller window widths.\n" }.joined()
+        let rich = MarkdownParser.parse(content)
+        let rendered = RichTextRenderer.render(rich, style: style)
+        let reader = TextReaderController(document: rich, rendered: rendered, style: style)
+        defer { reader.stop() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 740, height: 365), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = reader.scrollView
+        reader.scrollView.layoutSubtreeIfNeeded()
+        reader.textView.layoutManager?.ensureLayout(for: try XCTUnwrap(reader.textView.textContainer))
+        reader.textView.sizeToFit()
+        reader.scrollView.contentView.scroll(to: NSPoint(x: 0, y: 960))
+        let state = try XCTUnwrap(reader.readingState())
+        XCTAssertGreaterThan(state.character, 0)
+        XCTAssertGreaterThan(state.progress, 0)
+        window.setContentSize(NSSize(width: 400, height: 365))
+        reader.scrollView.layoutSubtreeIfNeeded()
+        reader.textView.layoutManager?.ensureLayout(for: try XCTUnwrap(reader.textView.textContainer))
+        reader.textView.sizeToFit()
+        reader.scrollView.contentView.scroll(to: .zero)
+        reader.restore(state)
+        let restored = try XCTUnwrap(reader.readingState())
+        XCTAssertTrue(abs(restored.character - state.character) < 80)
+        reader.restore(TextReadingState(character: Int.max, progress: 1))
+        XCTAssertTrue(try XCTUnwrap(reader.readingState()).progress > 0.98)
+    }
+
+    @MainActor func testShareUsesVisibleEditsAfterSavingCopy() throws {
+        let original = fixture("Searchable.pdf")
+        let reader = PDFReaderController(document: try XCTUnwrap(PDFDocument(url: original)), continuous: false)
+        defer { reader.stop() }
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        XCTAssertFalse(reader.needsShareSnapshot)
+        reader.addInk(points: [.zero, NSPoint(x: 60, y: 60)], on: try XCTUnwrap(reader.document.page(at: 0)))
+        try reader.saveCopy(to: copy, original: original)
+        XCTAssertFalse(reader.hasUnsavedAnnotations)
+        XCTAssertTrue(reader.needsShareSnapshot)
+        XCTAssertTrue(reader.canSaveOriginal)
+        reader.undoAnnotation()
+        XCTAssertFalse(reader.needsShareSnapshot)
+        reader.redoAnnotation()
+        XCTAssertTrue(reader.needsShareSnapshot)
+    }
+
+    @MainActor func testLibrarySearchKeepsReaderHiddenAndTabsInOrder() async throws {
+        let history = RecentDocuments(defaults: UserDefaults(suiteName: "Library.\(UUID())")!)
+        let workspace = Workspace(recents: history)
+        workspace.open(fixture("Welcome.md"))
+        let first = try XCTUnwrap(workspace.active)
+        workspace.open(fixture("Formatted.docx"))
+        for _ in 0..<100 where workspace.tabs.contains(where: \.loading) { try await Task.sleep(for: .milliseconds(30)) }
+        defer { workspace.tabs.forEach { $0.close() } }
+        workspace.select(first.id)
+        XCTAssertEqual(history.items.first?.name, "Welcome.md")
+        workspace.home()
+        let request = workspace.librarySearchID
+        workspace.showSearch()
+        XCTAssertTrue(workspace.showingHome)
+        XCTAssertNil(workspace.reader)
+        XCTAssertFalse(first.searchVisible)
+        XCTAssertTrue(workspace.librarySearchID != request)
+        workspace.select(first.id)
+        workspace.showSearch()
+        XCTAssertTrue(first.searchVisible)
+    }
+
+    @MainActor func testBookmarkRemovalAndIdleCheckpoint() throws {
+        let pdf = try XCTUnwrap(PDFDocument(url: fixture("Searchable.pdf")))
+        let reader = PDFReaderController(document: pdf, continuous: false)
+        defer { reader.stop() }
+        var writes = 0
+        reader.onReadingState = { _ in writes += 1 }
+        reader.toggleBookmark(at: 2)
+        reader.toggleBookmark(at: -1)
+        reader.toggleBookmark(at: Int.max)
+        XCTAssertEqual(reader.bookmarkedPages, [2])
+        reader.checkpoint()
+        reader.checkpoint()
+        XCTAssertEqual(writes, 1)
+        reader.toggleBookmark(at: 2)
+        XCTAssertEqual(reader.bookmarkedPages, [])
+        XCTAssertEqual(reader.page, 1)
+        XCTAssertEqual(writes, 2)
+    }
+
+    @MainActor func testHidingMarkupRestoresSelection() throws {
+        let session = DocumentSession(url: fixture("Searchable.pdf"), kind: .pdf)
+        defer { session.close() }
+        let reader = PDFReaderController(document: try XCTUnwrap(PDFDocument(url: fixture("Searchable.pdf"))), continuous: true)
+        session.pdf = reader
+        session.toggleMarkup()
+        reader.annotationTool = .pen
+        session.toggleMarkup()
+        XCTAssertFalse(session.markupVisible)
+        XCTAssertEqual(reader.annotationTool, .select)
+        XCTAssertEqual(reader.view.tool, .select)
+        reader.setZoom(1.5)
+        XCTAssertTrue(abs(reader.view.scaleFactor - 1.5) < 0.001)
+    }
+
+    // The command-line sandbox denies the filecoordinationd service. Keep real disk
+    // reads, atomic writes, revision checks, and PDF serialization in these tests.
+    // Native XCTest uses the production coordinator on a full Xcode installation.
+    private var testWriteCoordinator: PDFFileRevision.WriteCoordinator {
+        #if FOLIO_STANDALONE_TESTS
+        return { url, action in try action(url) }
+        #else
+        return PDFFileRevision.coordinateWrite
+        #endif
+    }
+
+    @MainActor func testSaveOriginalRoundTripAndUndoAfterRepeatedSaves() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ViewerOriginal-\(UUID()).pdf")
+        let alias = url.deletingLastPathComponent().appendingPathComponent("ViewerLink-\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: alias); try? FileManager.default.removeItem(at: url) }
+        try FileManager.default.copyItem(at: fixture("Searchable.pdf"), to: url)
+        let loaded = try DocumentLoader.load(url: url, kind: .pdf, style: ReadingStyle(size: 16, serif: false, spacing: 4))
+        let pdf = try XCTUnwrap(loaded.pdf)
+        let reader = PDFReaderController(document: pdf, continuous: true, originalRevision: loaded.pdfRevision)
+        defer { reader.stop() }
+        let page = try XCTUnwrap(pdf.page(at: 0)), count = page.annotations.count
+        let text = pdf.string
+        reader.addInk(points: [.init(x: 50, y: 80), .init(x: 90, y: 120)], on: page)
+        try reader.saveOriginal(to: url, coordinate: testWriteCoordinator)
+        XCTAssertFalse(reader.hasUnsavedAnnotations)
+        XCTAssertEqual(PDFDocument(url: url)?.page(at: 0)?.annotations.count, count + 1)
+        reader.addInk(points: [.init(x: 50, y: 180), .init(x: 90, y: 220)], on: page, color: .red)
+        try reader.saveOriginal(to: url, coordinate: testWriteCoordinator)
+        XCTAssertEqual(PDFDocument(url: url)?.page(at: 0)?.annotations.count, count + 2)
+        XCTAssertEqual(pdf.string, text); XCTAssertEqual(PDFDocument(url: url)?.string, text)
+        reader.undoAnnotation(); XCTAssertTrue(reader.hasUnsavedAnnotations)
+        reader.redoAnnotation(); XCTAssertFalse(reader.hasUnsavedAnnotations)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: url)
+        reader.undoAnnotation(); try reader.saveOriginal(to: alias, coordinate: testWriteCoordinator)
+        XCTAssertFalse(reader.hasUnsavedAnnotations)
+        XCTAssertEqual(PDFDocument(url: url)?.page(at: 0)?.annotations.count, count + 1)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: alias.path), url.path)
+    }
+
+    @MainActor func testOriginalSaveRejectsExternalChangesAndKeepsEdits() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ViewerConflict-\(UUID()).pdf")
+        let copy = url.deletingLastPathComponent().appendingPathComponent("ViewerCopy-\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: copy) }
+        try FileManager.default.copyItem(at: fixture("Searchable.pdf"), to: url)
+        let loaded = try DocumentLoader.load(url: url, kind: .pdf, style: ReadingStyle(size: 16, serif: false, spacing: 4))
+        let pdf = try XCTUnwrap(loaded.pdf)
+        let reader = PDFReaderController(document: pdf, continuous: true, originalRevision: loaded.pdfRevision)
+        defer { reader.stop() }
+        reader.addInk(points: [.init(x: 50, y: 80), .init(x: 90, y: 120)], on: try XCTUnwrap(pdf.page(at: 0)))
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        var external = try Data(contentsOf: url)
+        // Simulate another writer without changing file size or modification time.
+        external[external.count - 1] = external.last == 10 ? 32 : 10
+        try external.write(to: url)
+        if let date = attributes[.modificationDate] { try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path) }
+        do { try reader.saveOriginal(to: url, coordinate: testWriteCoordinator); XCTFail("Must reject an external revision") }
+        catch PDFSaveError.changedOutsideViewer {} catch { XCTFail("Unexpected error: \(error)") }
+        XCTAssertTrue(reader.hasUnsavedAnnotations)
+        XCTAssertTrue(reader.canUndoAnnotation)
+        XCTAssertEqual(try Data(contentsOf: url), external)
+        try reader.saveCopy(to: copy, original: url)
+        XCTAssertEqual(PDFDocument(url: copy)?.page(at: 0)?.annotations.count, pdf.page(at: 0)?.annotations.count)
+        XCTAssertEqual(try Data(contentsOf: url), external)
+    }
+
+    @MainActor func testOriginalSaveFailureDoesNotClearDirtyStateOrRecreateMissingFile() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ViewerMissing-\(UUID()).pdf")
+        let loaded = try DocumentLoader.load(url: fixture("Searchable.pdf"), kind: .pdf, style: ReadingStyle(size: 16, serif: false, spacing: 4))
+        let pdf = try XCTUnwrap(loaded.pdf)
+        let reader = PDFReaderController(document: pdf, continuous: true, originalRevision: loaded.pdfRevision)
+        defer { reader.stop(); try? FileManager.default.removeItem(at: url) }
+        reader.addInk(points: [.init(x: 50, y: 80), .init(x: 90, y: 120)], on: try XCTUnwrap(pdf.page(at: 0)))
+        XCTAssertThrowsError(try reader.saveOriginal(to: url, coordinate: testWriteCoordinator))
+        XCTAssertTrue(reader.hasUnsavedAnnotations)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        let unverified = PDFReaderController(document: pdf, continuous: true)
+        defer { unverified.stop() }
+        XCTAssertThrowsError(try unverified.saveOriginal(to: fixture("Searchable.pdf")))
+    }
+
+    @MainActor func testLiveInkRendersBeforeMouseUpWithAntialiasedEdges() throws {
+        try withPenReader { reader, page, event in
+            reader.view.autoScales = false
+            reader.view.scaleFactor = 1.7
+            reader.view.layoutDocumentView()
+            reader.strokeWidth = 2.5
+            let baseline = page.annotations.count
+            let start = NSPoint(x: 150.25, y: 310.5)
+            reader.view.mouseDown(with: try event(.leftMouseDown, start))
+            let preview = try XCTUnwrap(reader.view.subviews.compactMap { $0 as? InkPreviewView }.first)
+            let dot = try XCTUnwrap(preview.strokeLayer.path)
+            for index in 1...60 {
+                let point = NSPoint(x: start.x + CGFloat(index) * 2, y: start.y + sin(CGFloat(index) / 9) * 25)
+                reader.view.mouseDragged(with: try event(.leftMouseDragged, point))
+            }
+            XCTAssertEqual(page.annotations.count, baseline)
+            XCTAssertTrue(preview.strokeLayer.path != dot)
+            // No forced view/layer update: rasterize precisely what the input handler
+            // has already submitted, before the pointer is lifted.
+            for scale: CGFloat in [1, 2] {
+                let width = Int(preview.bounds.width * scale), height = Int(preview.bounds.height * scale)
+                let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                    bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.scaleBy(x: scale, y: scale)
+                preview.layer?.render(in: context)
+                let bytes = try XCTUnwrap(context.data).bindMemory(to: UInt8.self, capacity: width * height * 4)
+                var inkPixels = 0, edgePixels = 0
+                for index in 0..<(width * height) {
+                    let alpha = bytes[index * 4 + 3]
+                    if alpha > 0 { inkPixels += 1 }
+                    if alpha > 0 && alpha < 255 { edgePixels += 1 }
+                }
+                XCTAssertGreaterThan(inkPixels, Int(300 * scale * scale))
+                XCTAssertGreaterThan(edgePixels, Int(100 * scale))
+                if let directory = ProcessInfo.processInfo.environment["VIEWER_INK_SNAPSHOT_DIR"] {
+                    let destination = URL(fileURLWithPath: directory, isDirectory: true)
+                    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+                    let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(context.makeImage()))
+                    try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: destination.appendingPathComponent("live-ink-\(Int(scale))x.png"))
+                }
+            }
+        }
+    }
+
+    @MainActor func testInkPreviewTracksRetinaScaleWithoutChangingStrokeGeometry() throws {
+        @MainActor final class DisplayWindow: NSWindow {
+            var simulatedScale: CGFloat = 2
+            override var backingScaleFactor: CGFloat { simulatedScale }
+        }
+        let window = DisplayWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        let preview = InkPreviewView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        preview.lineWidth = 1.5
+        preview.geometry.append(NSPoint(x: 12.25, y: 20.75))
+        preview.geometry.append(NSPoint(x: 110.5, y: 95.25))
+        window.contentView = preview
+        let shape = preview.strokeLayer
+        XCTAssertFalse(preview.layer is CAShapeLayer)
+        XCTAssertTrue(shape.superlayer === preview.layer)
+        XCTAssertEqual(shape.contentsScale, 2) // Correct before the first display frame.
+        preview.updateLayer()
+        let path = try XCTUnwrap(shape.path)
+        XCTAssertEqual(shape.lineWidth, 1.5)
+        XCTAssertFalse(shape.shouldRasterize)
+        for scale: CGFloat in [1, 2] {
+            window.simulatedScale = scale
+            preview.viewDidChangeBackingProperties()
+            XCTAssertEqual(shape.contentsScale, scale)
+            XCTAssertEqual(shape.rasterizationScale, scale)
+            XCTAssertTrue(preview.strokeLayer === shape)
+            XCTAssertTrue(shape.path == path)
+            XCTAssertEqual(shape.lineWidth, 1.5)
+            XCTAssertTrue(shape.animationKeys()?.isEmpty ?? true)
+        }
+        // A later layer update must also preserve Retina resolution.
+        shape.contentsScale = 1
+        preview.updateLayer()
+        XCTAssertEqual(shape.contentsScale, 2)
+        XCTAssertTrue(shape.path == path)
+    }
+
+    @MainActor func testPenRetainsVectorLayerUntilPageDrawAndDoesNotRepublishUnchangedState() throws {
+        try withPenReader { reader, page, event in
+            let start = NSPoint(x: 160, y: 300), end = NSPoint(x: 250, y: 330)
+            reader.view.mouseDown(with: try event(.leftMouseDown, start))
+            reader.view.mouseDragged(with: try event(.leftMouseDragged, end))
+            let preview = try XCTUnwrap(reader.view.subviews.compactMap { $0 as? InkPreviewView }.first)
+            let shape = preview.strokeLayer
+            XCTAssertTrue(preview.wantsUpdateLayer)
+            XCTAssertNotNil(shape.path); XCTAssertEqual(shape.lineCap, .round)
+            let baseline = page.annotations.count
+            reader.view.mouseUp(with: try event(.leftMouseUp, end))
+            XCTAssertTrue(preview.superview === reader.view) // No blank handoff frame on pointer-up.
+            XCTAssertTrue(preview.strokeLayer === shape)
+            XCTAssertEqual(page.annotations.count, baseline + 1)
+            var changes = 0
+            let observation = reader.objectWillChange.sink { changes += 1 }
+            reader.view.mouseDown(with: try event(.leftMouseDown, NSPoint(x: 170, y: 400)))
+            reader.view.mouseUp(with: try event(.leftMouseUp, NSPoint(x: 260, y: 420)))
+            XCTAssertTrue(preview.superview === reader.view) // Starting another stroke preserves the pending one.
+            XCTAssertEqual(changes, 0)
+            withExtendedLifetime(observation) {}
+            reader.undoAnnotation()
+            XCTAssertTrue(reader.view.subviews.compactMap { $0 as? InkPreviewView }.isEmpty)
+            XCTAssertEqual(page.annotations.count, baseline + 1)
+        }
+    }
+
+    @MainActor func testPageDrawAcknowledgementCannotRemoveANewerStroke() throws {
+        try withPenReader { reader, page, event in
+            @MainActor func stroke(_ y: CGFloat) throws {
+                reader.view.mouseDown(with: try event(.leftMouseDown, NSPoint(x: 160, y: y)))
+                reader.view.mouseUp(with: try event(.leftMouseUp, NSPoint(x: 250, y: y)))
+            }
+            try stroke(300)
+            let first = try XCTUnwrap(reader.view.subviews.compactMap { $0 as? InkPreviewView }.first)
+            let bounds = reader.view.bounds
+            let midpoint = reader.view.convert(first.geometry.path.bounds, from: first).midX
+            let left = CGRect(x: bounds.minX, y: bounds.minY, width: midpoint - bounds.minX, height: bounds.height)
+            let right = CGRect(x: midpoint, y: bounds.minY, width: bounds.maxX - midpoint, height: bounds.height)
+            XCTAssertTrue(reader.view.inkRendered(on: PDFPage(), in: bounds).isEmpty)
+            XCTAssertTrue(reader.view.inkRendered(on: page, in: left).isEmpty)
+            XCTAssertTrue(first.superview === reader.view)
+            let completed = reader.view.inkRendered(on: page, in: right)
+            XCTAssertEqual(completed.count, 1)
+            try stroke(400)
+            let second = try XCTUnwrap(reader.view.subviews.compactMap { $0 as? InkPreviewView }.last)
+            reader.view.finishInkHandoff(completed)
+            XCTAssertNil(first.superview)
+            XCTAssertTrue(second.superview === reader.view)
+            reader.view.finishInkHandoff(reader.view.inkRendered(on: page, in: bounds))
+            XCTAssertNil(second.superview)
+            XCTAssertEqual(page.annotations.count, 2)
+        }
+    }
+
+    @MainActor func testPDFDarkPagesPersistIndependentlyAndPreserveDocument() throws {
+        let suite = "ViewerDarkPages.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = Preferences(defaults: defaults)
+        XCTAssertFalse(preferences.pdfDarkPages)
+        preferences.appearance = "light"; preferences.pdfDarkPages = true
+        let restored = Preferences(defaults: defaults)
+        XCTAssertTrue(restored.pdfDarkPages); XCTAssertEqual(restored.appearance, "light")
+        let source = fixture("Searchable.pdf")
+        let sourceData = try Data(contentsOf: source)
+        let document = try XCTUnwrap(PDFDocument(url: source))
+        let reader = PDFReaderController(document: document, continuous: true)
+        defer { reader.stop() }
+        let page = try XCTUnwrap(document.page(at: 0))
+        reader.addInk(points: [NSPoint(x: 80, y: 100), NSPoint(x: 100, y: 150)], on: page, color: .red)
+        reader.annotationTool = .pen
+        let originalInk = page.annotations.last?.color
+        let originalState = reader.readingState()
+        let exportedBefore = try XCTUnwrap(PDFDocument(data: try XCTUnwrap(document.dataRepresentation())))
+        reader.view.setDarkPages(true)
+        XCTAssertTrue(reader.view.darkPages); XCTAssertEqual(reader.view.contentFilters.count, 3)
+        XCTAssertTrue(reader.hasUnsavedAnnotations); XCTAssertTrue(reader.canUndoAnnotation)
+        XCTAssertEqual(reader.annotationTool, .pen)
+        XCTAssertEqual(page.annotations.last?.color, originalInk)
+        XCTAssertEqual(reader.readingState(), originalState)
+        let exportedAfter = try XCTUnwrap(PDFDocument(data: try XCTUnwrap(document.dataRepresentation())))
+        XCTAssertEqual(exportedAfter.pageCount, exportedBefore.pageCount)
+        XCTAssertEqual(exportedAfter.string, exportedBefore.string)
+        XCTAssertEqual(exportedAfter.page(at: 0)?.annotations.count, exportedBefore.page(at: 0)?.annotations.count)
+        XCTAssertEqual(exportedAfter.page(at: 0)?.annotations.last?.color, exportedBefore.page(at: 0)?.annotations.last?.color)
+        XCTAssertEqual(exportedAfter.page(at: 0)?.annotations.last?.bounds, exportedBefore.page(at: 0)?.annotations.last?.bounds)
+        reader.view.setDarkPages(false)
+        XCTAssertTrue(reader.view.contentFilters.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: source), sourceData)
+        preferences.pdfDarkPages = false
+        XCTAssertFalse(Preferences(defaults: defaults).pdfDarkPages)
+    }
+
+    @MainActor func testSmoothedInkPreservesEndpointsAndExport() throws {
+        let points = [NSPoint(x: 40, y: 80), NSPoint(x: 70, y: 120), NSPoint(x: 100, y: 70), NSPoint(x: 140, y: 90)]
+        let geometry = SmoothInkPath()
+        points.forEach { geometry.append($0) }
+        let path = geometry.path
+        XCTAssertEqual(path.currentPoint, points.last!)
+        XCTAssertTrue((0..<path.elementCount).contains { path.element(at: $0) == .cubicCurveTo })
+        let document = PDFDocument(), page = PDFPage()
+        page.setBounds(NSRect(x: 0, y: 0, width: 200, height: 200), for: .mediaBox)
+        document.insert(page, at: 0)
+        let annotation = try XCTUnwrap(AnnotationPDFView.ink(points: points, page: page, color: .black, width: 3))
+        page.addAnnotation(annotation)
+        let local = try XCTUnwrap(annotation.paths?.first)
+        XCTAssertEqual(local.elementCount, path.elementCount)
+        XCTAssertTrue(abs(local.currentPoint.x + annotation.bounds.minX - points.last!.x) < 0.01)
+        XCTAssertTrue(abs(local.currentPoint.y + annotation.bounds.minY - points.last!.y) < 0.01)
+        let saved = try XCTUnwrap(PDFDocument(data: try XCTUnwrap(document.dataRepresentation())))
+        let savedPage = try XCTUnwrap(saved.page(at: 0))
+        let before = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(page.thumbnail(of: NSSize(width: 400, height: 400), for: .mediaBox).tiffRepresentation)))
+        let after = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(savedPage.thumbnail(of: NSSize(width: 400, height: 400), for: .mediaBox).tiffRepresentation)))
+        var changed = 0, ink = 0
+        for y in 0..<min(before.pixelsHigh, after.pixelsHigh) {
+            for x in 0..<min(before.pixelsWide, after.pixelsWide) {
+                let a = before.colorAt(x: x, y: y)!.usingColorSpace(.deviceRGB)!.redComponent < 0.6
+                let b = after.colorAt(x: x, y: y)!.usingColorSpace(.deviceRGB)!.redComponent < 0.6
+                if a || b { ink += 1 }; if a != b { changed += 1 }
+            }
+        }
+        XCTAssertGreaterThan(ink, 100)
+        XCTAssertTrue(Double(changed) / Double(max(ink, 1)) < 0.1, "Export changed smoothed ink geometry")
+    }
+
+    @MainActor func testReadingModeKeepsPenAndIndependentColors() {
+        let history = RecentDocuments(defaults: UserDefaults(suiteName: "ViewerReadingInk.\(UUID())")!)
+        let workspace = Workspace(recents: history)
+        let session = DocumentSession(url: fixture("Searchable.pdf"), kind: .pdf)
+        let reader = PDFReaderController(document: PDFDocument(), continuous: true)
+        defer { reader.stop() }
+        session.pdf = reader; workspace.tabs = [session]; workspace.select(session.id)
+        reader.annotationTool = .pen; reader.penColor = InkSwatch.all[4].color
+        reader.highlightColor = InkSwatch.all[6].color; reader.strokeWidth = 6
+        workspace.toggleReadingMode()
+        XCTAssertTrue(workspace.readingMode); XCTAssertEqual(reader.annotationTool, .pen)
+        XCTAssertEqual(reader.view.inkColor, InkSwatch.all[4].color)
+        reader.annotationTool = .marker
+        XCTAssertEqual(reader.view.markerColor, InkSwatch.all[6].color)
+        workspace.toggleReadingMode()
+        XCTAssertEqual(reader.annotationTool, .marker); XCTAssertEqual(reader.strokeWidth, 6)
+    }
+
+    @MainActor func testAppearancePersistsAndInvalidValueUsesSystem() throws {
+        let suite = "ViewerAppearance.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = Preferences(defaults: defaults)
+        for appearance in ["dark", "light", "system"] {
+            preferences.appearance = appearance
+            let restored = Preferences(defaults: defaults)
+            XCTAssertEqual(restored.appearance, appearance)
+            XCTAssertEqual(restored.colorScheme, preferences.colorScheme)
+        }
+        defaults.set("invalid", forKey: "reading.appearance")
+        XCTAssertEqual(Preferences(defaults: defaults).appearance, "system")
+        XCTAssertNil(Preferences(defaults: defaults).colorScheme)
+    }
+
+    func testHomeFiltersAndSortAcrossFormats() {
+        let items = [
+            RecentDocument(name: "Notes.md", path: "/a/Notes.md", opened: Date(timeIntervalSince1970: 3), pinned: false, kind: .markdown),
+            RecentDocument(name: "Report.pdf", path: "/b/Report.pdf", opened: Date(timeIntervalSince1970: 2), pinned: true, kind: .pdf),
+            RecentDocument(name: "Brief.docx", path: "/c/Brief.docx", opened: Date(timeIntervalSince1970: 1), pinned: true, kind: .word)
+        ]
+        XCTAssertEqual(HomeDocumentFilter.documents(items, query: "", filter: .all, sort: .recent).map(\.name), ["Notes.md", "Report.pdf", "Brief.docx"])
+        XCTAssertEqual(HomeDocumentFilter.documents(items, query: "", filter: .all, sort: .name).map(\.name), ["Brief.docx", "Notes.md", "Report.pdf"])
+        XCTAssertEqual(HomeDocumentFilter.documents(items, query: "  REPORT  ", filter: .pinned, sort: .recent).map(\.name), ["Report.pdf"])
+        XCTAssertEqual(HomeDocumentFilter.documents(items, query: "", filter: .markdown, sort: .recent).count, 1)
+        XCTAssertEqual(HomeDocumentFilter.documents(items, query: "Notes", filter: .word, sort: .recent).count, 0)
+    }
+
+    func testHomeReadingProgressClampsChangedPageCounts() {
+        var state = PDFReadingState(); state.page = 8
+        var item = RecentDocument(name: "Read.pdf", path: "/Read.pdf", opened: .now, pinned: false, kind: .pdf, readingState: state, pageCount: 3)
+        XCTAssertEqual(item.readingProgressLabel, "Page 3 of 3"); XCTAssertEqual(item.readingProgress, 1)
+        item.pageCount = nil
+        XCTAssertEqual(item.readingProgressLabel, "Page 9"); XCTAssertNil(item.readingProgress)
+        item.kind = .word
+        XCTAssertEqual(item.readingProgressLabel, "Ready to read"); XCTAssertNil(item.readingProgress)
+    }
+
+    @MainActor func testShareCopiesAllFormatsAndCleansUp() async throws {
+        for name in ["Welcome.md", "Formatted.docx", "Searchable.pdf", "Locked.pdf"] {
+            let source = fixture(name)
+            guard FileManager.default.fileExists(atPath: source.path) else { continue }
+            var copy: SharedDocumentCopy? = try await SharedDocumentCopy.prepare(source: source)
+            let sharedURL = try XCTUnwrap(copy?.url)
+            XCTAssertEqual(sharedURL.lastPathComponent, name)
+            XCTAssertFalse(sharedURL == source)
+            XCTAssertEqual(try Data(contentsOf: sharedURL), try Data(contentsOf: source))
+            copy = nil
+            XCTAssertFalse(FileManager.default.fileExists(atPath: sharedURL.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        }
+        do {
+            _ = try await SharedDocumentCopy.prepare(source: fixture("missing-share-file.pdf"))
+            XCTFail("Missing file should fail to share")
+        } catch { }
+    }
+
+    @MainActor func testSharingIncludesAnnotationsWithoutSavingOriginal() async throws {
+        let source = fixture("Searchable.pdf")
+        let original = try Data(contentsOf: source)
+        let document = try XCTUnwrap(PDFDocument(url: source))
+        let reader = PDFReaderController(document: document, continuous: true)
+        defer { reader.stop() }
+        let page = try XCTUnwrap(document.page(at: 0))
+        let oldCount = page.annotations.count
+        reader.addInk(points: [NSPoint(x: 40, y: 80), NSPoint(x: 90, y: 110)], on: page)
+        let data = try XCTUnwrap(document.dataRepresentation())
+        let copy = try await SharedDocumentCopy.prepare(source: source, pdfData: data)
+        let shared = try XCTUnwrap(PDFDocument(url: copy.url))
+        XCTAssertEqual(shared.page(at: 0)?.annotations.count, oldCount + 1)
+        XCTAssertTrue(reader.hasUnsavedAnnotations)
+        XCTAssertTrue(reader.canUndoAnnotation)
+        XCTAssertEqual(try Data(contentsOf: source), original)
+        withExtendedLifetime(copy) {}
+    }
+
     private var fixtureRoot: URL {
         #if !FOLIO_STANDALONE_TESTS
         if let bundled = Bundle(for: DocumentTests.self).url(forResource: "Fixtures", withExtension: nil) { return bundled }

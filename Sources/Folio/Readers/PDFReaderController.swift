@@ -21,19 +21,26 @@ struct PDFOutlineItem: Identifiable {
     private var matches: [PDFSelection] = []
     private var observations: [NSObjectProtocol] = []
     private var searchTask: Task<Void, Never>?
+    private var acceptingMatches = false
     var fitMode = "page"
     @Published var readingMode = false
     @Published var sidebarVisible = true
     @Published var bookmarkedPages: [Int] = []
     @Published var layoutMode = "continuous"
-    @Published var penColor: NSColor = .systemBlue { didSet { view.inkColor = penColor } }
-    @Published var highlightColor: NSColor = .systemYellow { didSet { view.markerColor = highlightColor } }
+    @Published var penColor: NSColor = InkSwatch.all[1].color { didSet { view.inkColor = penColor } }
+    @Published var highlightColor: NSColor = InkSwatch.all[6].color { didSet { view.markerColor = highlightColor } }
     @Published var annotationTool: AnnotationTool = .select { didSet { view.tool = annotationTool } }
     @Published var strokeWidth: Double = 2.5 { didSet { view.strokeWidth = strokeWidth } }
     @Published var hasUnsavedAnnotations = false
     @Published var canUndoAnnotation = false
     @Published var canRedoAnnotation = false
-    var onReadingState: ((PDFReadingState) -> Void)?
+    var onReadingState: ((PDFReadingState) -> Void)? { didSet { lastCheckpoint = nil } }
+    private var lastCheckpoint: PDFReadingState?
+    private var originalAnnotations: Set<ObjectIdentifier> = []
+    // Saving a separate copy clears the close prompt, but the on-screen PDF may
+    // still differ from the original file used by Share.
+    var needsShareSnapshot: Bool { changedAnnotations != originalAnnotations }
+    var canSaveOriginal: Bool { allowsAnnotations && (hasUnsavedAnnotations || needsShareSnapshot) }
     private var checkpointTimer: Timer?
     private var pendingRestore: PDFReadingState?
     private struct AnnotationEdit {
@@ -47,9 +54,12 @@ struct PDFOutlineItem: Identifiable {
     // Retain touched objects even when a redo branch is discarded so identities cannot be reused.
     private var trackedAnnotations: [ObjectIdentifier: PDFAnnotation] = [:]
     private var restoring = false
-    init(document: PDFDocument, continuous: Bool) {
+    private var originalRevision: PDFFileRevision?
+    init(document: PDFDocument, continuous: Bool, originalRevision: PDFFileRevision? = nil) {
         self.document = document; self.continuous = continuous; locked = document.isLocked
+        self.originalRevision = originalRevision
         super.init()
+        view.inkColor = penColor; view.markerColor = highlightColor
         layoutMode = continuous ? "continuous" : "single"
         view.onStroke = { [weak self] page, annotation in self?.recordAnnotations([(page, annotation)]) }
         view.onErase = { [weak self] annotations in self?.recordAnnotations(annotations, removing: true) }
@@ -80,7 +90,12 @@ struct PDFOutlineItem: Identifiable {
     var pageCount: Int { document.pageCount }
     func unlock(_ password: String) -> Bool {
         guard document.unlock(withPassword: password) else { return false }
-        locked = false; view.needsLayout = true; outline = Self.makeOutline(document.outlineRoot); fitPage(); return true
+        locked = false
+        bookmarkedPages = bookmarkedPages.filter { $0 < pageCount }
+        view.needsLayout = true
+        outline = Self.makeOutline(document.outlineRoot)
+        fitPage()
+        return true
     }
     private func updatePage() { if let current = view.currentPage { page = document.index(for: current) + 1 } }
     func go(to number: Int) {
@@ -103,7 +118,14 @@ struct PDFOutlineItem: Identifiable {
         view.displayMode = layoutMode == "single" ? .singlePage : layoutMode == "twoUp" ? .twoUp : layoutMode == "twoUpContinuous" ? .twoUpContinuous : .singlePageContinuous
         if fitMode == "width" { fitWidth() }
     }
-    func zoomBy(_ factor: Double) { view.cancelStroke(); fitMode = "custom"; view.autoScales = false; view.scaleFactor = min(view.maxScaleFactor, max(view.minScaleFactor, view.scaleFactor * factor)) }
+    func zoomBy(_ factor: Double) { setZoom(view.scaleFactor * factor) }
+    func setZoom(_ scale: Double) {
+        guard scale.isFinite else { return }
+        view.cancelStroke()
+        fitMode = "custom"
+        view.autoScales = false
+        view.scaleFactor = min(view.maxScaleFactor, max(view.minScaleFactor, scale))
+    }
     func fitPage() { view.cancelStroke(); fitMode = "page"; view.autoScales = true }
     func fitWidth() {
         view.cancelStroke()
@@ -115,28 +137,44 @@ struct PDFOutlineItem: Identifiable {
         let scale = max(view.minScaleFactor, min(view.maxScaleFactor, (view.bounds.width - 28) / width))
         if abs(view.scaleFactor - scale) > 0.001 { view.scaleFactor = scale }
     }
-    func search(_ query: String) {
+    func search(_ query: String, matchCase: Bool = false) {
+        acceptingMatches = false
         searchTask?.cancel(); document.cancelFindString()
         matches = []; matchCount = 0; matchIndex = 0; searching = false; view.highlightedSelections = []
         guard !query.isEmpty, !locked else { return }
+        searching = true
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled, let self else { return }
-            self.searching = true; self.document.beginFindString(query, withOptions: [.caseInsensitive])
+            self.acceptingMatches = true
+            self.document.beginFindString(query, withOptions: matchCase ? [] : [.caseInsensitive])
         }
     }
     nonisolated func didMatchString(_ instance: PDFSelection) {
         MainActor.assumeIsolated { receiveMatch(instance) }
     }
     private func receiveMatch(_ instance: PDFSelection) {
-        guard searching, matches.count < 10_000 else { return }
+        guard acceptingMatches, matches.count < 10_000 else { return }
         instance.color = NSColor.systemYellow.withAlphaComponent(0.45)
-        matches.append(instance); matchCount = matches.count
+        matches.append(instance)
+        // Avoid invalidating the entire SwiftUI workspace on every hit in a long document.
+        if matches.count == 1 || matches.count.isMultiple(of: 100) { matchCount = matches.count }
         if matches.count == 1 { matchIndex = 1; showMatch() }
-        if matches.count == 10_000 { document.cancelFindString(); searching = false; view.highlightedSelections = matches }
+        if matches.count == 10_000 {
+            acceptingMatches = false
+            document.cancelFindString()
+            searching = false
+            view.highlightedSelections = matches
+        }
     }
     nonisolated func documentDidEndDocumentFind(_ notification: Notification) {
-        MainActor.assumeIsolated { searching = false; view.highlightedSelections = matches }
+        MainActor.assumeIsolated {
+            guard acceptingMatches else { return }
+            acceptingMatches = false
+            matchCount = matches.count
+            searching = false
+            view.highlightedSelections = matches
+        }
     }
     func nextMatch(_ delta: Int = 1) { guard !matches.isEmpty else { return }; matchIndex = (matchIndex - 1 + delta + matches.count) % matches.count + 1; showMatch() }
     private func showMatch() { let selection = matches[matchIndex - 1]; view.setCurrentSelection(selection, animate: false); view.go(to: selection) }
@@ -160,7 +198,7 @@ struct PDFOutlineItem: Identifiable {
     }
     func restore(_ state: PDFReadingState) {
         pendingRestore = state; readingMode = state.readingMode; sidebarVisible = state.sidebarVisible
-        bookmarkedPages = state.bookmarks.filter { $0 >= 0 && $0 < document.pageCount }
+        bookmarkedPages = Array(Set(state.bookmarks.filter { $0 >= 0 && (locked || $0 < document.pageCount) })).sorted()
         view.needsLayout = true
     }
     private func restoreIfReady() {
@@ -171,7 +209,11 @@ struct PDFOutlineItem: Identifiable {
         setLayout(state.layout)
         view.autoScales = false
         view.scaleFactor = state.scale.isFinite ? min(8, max(0.1, state.scale)) : 1
-        fitMode = state.fit
+        switch state.fit {
+        case "page": fitPage()
+        case "width": fitWidth()
+        default: fitMode = "custom"
+        }
         view.layoutDocumentView()
         if state.x.isFinite && state.y.isFinite { view.go(to: PDFDestination(page: target, at: NSPoint(x: state.x, y: state.y))) }
         if let scroll = view.documentView?.enclosingScrollView,
@@ -184,13 +226,16 @@ struct PDFOutlineItem: Identifiable {
         updatePage(); restoring = false
     }
     func checkpoint() {
-        guard !restoring else { return }
+        guard !restoring, !locked, let onReadingState else { return }
         let state = readingState()
+        guard lastCheckpoint != state else { return }
         guard [state.x, state.y, state.scale, state.scrollX, state.scrollY, state.viewportWidth, state.viewportHeight].allSatisfy(\.isFinite) else { return }
-        onReadingState?(state)
+        lastCheckpoint = state
+        onReadingState(state)
     }
-    func toggleBookmark() {
-        let index = max(0, page - 1)
+    func toggleBookmark() { toggleBookmark(at: page - 1) }
+    func toggleBookmark(at index: Int) {
+        guard !locked, (0..<pageCount).contains(index) else { return }
         if bookmarkedPages.contains(index) { bookmarkedPages.removeAll { $0 == index } }
         else { bookmarkedPages.append(index); bookmarkedPages.sort() }
         checkpoint()
@@ -227,9 +272,15 @@ struct PDFOutlineItem: Identifiable {
         }
     }
     private func annotationChanged() {
-        hasUnsavedAnnotations = changedAnnotations != savedAnnotations
-        canUndoAnnotation = !undoAnnotations.isEmpty; canRedoAnnotation = !redoAnnotations.isEmpty
-        view.needsDisplay = true
+        let dirty = changedAnnotations != savedAnnotations
+        let undoable = !undoAnnotations.isEmpty, redoable = !redoAnnotations.isEmpty
+        // Subsequent strokes normally leave these three flags unchanged. Avoid rebuilding
+        // the SwiftUI reader/toolbars on every pointer-up when there is no UI state change.
+        if hasUnsavedAnnotations != dirty { hasUnsavedAnnotations = dirty }
+        if canUndoAnnotation != undoable { canUndoAnnotation = undoable }
+        if canRedoAnnotation != redoable { canRedoAnnotation = redoable }
+        // PDFKit invalidates the changed annotation itself. A whole-view invalidation
+        // here makes every pen-up redraw the page and interrupts live ink tracking.
     }
     func undoAnnotation() {
         view.cancelStroke()
@@ -242,6 +293,17 @@ struct PDFOutlineItem: Identifiable {
         guard let edit = redoAnnotations.popLast() else { return }
         edit.annotations.forEach { if edit.removing { $0.0.removeAnnotation($0.1) } else { $0.0.addAnnotation($0.1) } }
         undoAnnotations.append(edit); trackChanges(edit); annotationChanged()
+    }
+    func saveOriginal(to original: URL, coordinate: PDFFileRevision.WriteCoordinator = PDFFileRevision.coordinateWrite) throws {
+        view.cancelStroke()
+        guard allowsAnnotations else { throw ReaderError.permission }
+        guard let originalRevision else { throw PDFSaveError.missingOriginalRevision }
+        guard let data = document.dataRepresentation() else {
+            throw NSError(domain: "Viewer", code: 2, userInfo: [NSLocalizedDescriptionKey: "The annotated PDF could not be exported."])
+        }
+        self.originalRevision = try originalRevision.replace(at: original, with: data, coordinate: coordinate)
+        originalAnnotations = changedAnnotations
+        savedAnnotations = changedAnnotations; hasUnsavedAnnotations = false
     }
     func saveCopy(to destination: URL, original: URL) throws {
         view.cancelStroke()

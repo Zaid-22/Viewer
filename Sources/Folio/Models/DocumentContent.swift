@@ -13,7 +13,14 @@ enum DocumentKind: String, Codable {
     }
     var label: String { switch self { case .pdf: "PDF"; case .markdown: "Markdown"; case .word: "Word" } }
     var icon: String { switch self { case .pdf: "doc.richtext"; case .markdown: "text.alignleft"; case .word: "doc.text" } }
-    static var types: [UTType] { [.pdf] + ["md", "markdown", "docx"].compactMap { UTType(filenameExtension: $0) } }
+    var contentTypes: [UTType] {
+        switch self {
+        case .pdf: [.pdf]
+        case .markdown: ["md", "markdown"].compactMap { UTType(filenameExtension: $0) }
+        case .word: [UTType(filenameExtension: "docx")].compactMap { $0 }
+        }
+    }
+    static var types: [UTType] { pdf.contentTypes + markdown.contentTypes + word.contentTypes }
 }
 enum ReaderError: LocalizedError {
     case unsupported, invalid(String), tooLarge, missing, permission

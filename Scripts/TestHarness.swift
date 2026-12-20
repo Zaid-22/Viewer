@@ -16,9 +16,33 @@ func XCTAssertThrowsError<T>(_ expression: @autoclosure () throws -> T, _ messag
 func XCTUnwrap<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #line) throws -> T { if let value { return value }; XCTFail("Unexpected nil",file:file,line:line); throw NSError(domain:"FolioTests",code:1) }
 @main struct TestRunner {
     @MainActor static func main() async {
-        _ = NSApplication.shared
         let tests = DocumentTests()
         let cases: [(String, () async throws -> Void)] = [
+            ("Moved files cannot reuse unrelated bookmarks", { try tests.testMovedFileDoesNotReuseUnrelatedBookmark() }),
+            ("Cancelled PDF results stay cleared", { try await tests.testPDFSearchIgnoresSupersededResults() }),
+            ("HidingMarkupRestoresSelection", { try tests.testHidingMarkupRestoresSelection() }),
+            ("BookmarkRemovalAndIdleCheckpoint", { try tests.testBookmarkRemovalAndIdleCheckpoint() }),
+            ("LibrarySearchKeepsReaderHiddenAndTabsInOrder", { try await tests.testLibrarySearchKeepsReaderHiddenAndTabsInOrder() }),
+            ("ShareUsesVisibleEditsAfterSavingCopy", { try tests.testShareUsesVisibleEditsAfterSavingCopy() }),
+            ("TextReaderRestoresAtNarrowerWidth", { try tests.testTextReaderRestoresAtNarrowerWidth() }),
+            ("TextHistorySurvivesRestartAndMove", { try tests.testTextHistorySurvivesRestartAndMove() }),
+            ("CaseSensitiveTextSearch", { tests.testCaseSensitiveTextSearch() }),
+            ("FolderSearchAndTextProgress", { tests.testFolderSearchAndTextProgress() }),
+            ("Live ink has visible antialiased pixels before pointer-up", { try tests.testLiveInkRendersBeforeMouseUpWithAntialiasedEdges() }),
+            ("Pen preview follows Retina scale without changing geometry", { try tests.testInkPreviewTracksRetinaScaleWithoutChangingStrokeGeometry() }),
+            ("Save original repeatedly and undo from the saved state", { try tests.testSaveOriginalRoundTripAndUndoAfterRepeatedSaves() }),
+            ("External PDF changes are preserved with edits still unsaved", { try tests.testOriginalSaveRejectsExternalChangesAndKeepsEdits() }),
+            ("Failed original saves retain edits and do not recreate missing files", { try tests.testOriginalSaveFailureDoesNotClearDirtyStateOrRecreateMissingFile() }),
+            ("Pen retains its vector layer and avoids redundant UI refreshes", { try tests.testPenRetainsVectorLayerUntilPageDrawAndDoesNotRepublishUnchangedState() }),
+            ("Page draw acknowledges only committed ink from that frame", { try tests.testPageDrawAcknowledgementCannotRemoveANewerStroke() }),
+            ("Dark PDF pages preserve files, ink, and independent preference", { try tests.testPDFDarkPagesPersistIndependentlyAndPreserveDocument() }),
+            ("Smooth ink geometry survives export", { try tests.testSmoothedInkPreservesEndpointsAndExport() }),
+            ("Reading mode retains tools and colors", { tests.testReadingModeKeepsPenAndIndependentColors() }),
+            ("Appearance persistence and fallback", { try tests.testAppearancePersistsAndInvalidValueUsesSystem() }),
+            ("Home filters and sorting", { tests.testHomeFiltersAndSortAcrossFormats() }),
+            ("Home page progress bounds", { tests.testHomeReadingProgressClampsChangedPageCounts() }),
+            ("Share original formats and cleanup", { try await tests.testShareCopiesAllFormatsAndCleansUp() }),
+            ("Share annotated copy preserves original and dirty state", { try await tests.testSharingIncludesAnnotationsWithoutSavingOriginal() }),
             ("Document kinds", { try tests.testDocumentKindsAreCaseInsensitive() }),
             ("Markdown structure", { tests.testMarkdownStructure() }),
             ("Markdown setext and fences", { tests.testSetextHeadingsAndUnterminatedFence() }),
@@ -69,13 +93,30 @@ func XCTUnwrap<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #lin
             ("Eraser reopened ink geometry", { try tests.testEraserWorksOnReopenedInk() }),
             ("PDF navigation and zoom", { try tests.testPDFNavigationAndZoom() })
         ]
-        for (name, run) in cases {
+        // Isolate AppKit/PDFKit run-loop and tile state between cases. In restricted
+        // command-line sessions, a deferred GPU tile teardown can crash the next test.
+        guard CommandLine.arguments.count == 2 else {
+            var failed = 0
+            for (index, test) in cases.enumerated() {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+                process.arguments = [String(index)]
+                do {
+                    try process.run(); process.waitUntilExit()
+                    if process.terminationStatus != 0 { failed += 1; print("FAILED PROCESS: \(test.0)") }
+                } catch { failed += 1; print("Could not run \(test.0): \(error)") }
+            }
+            print("\(cases.count) cases, \(failed) failed cases")
+            exit(failed == 0 ? 0 : 1)
+        }
+        guard let index = Int(CommandLine.arguments[1]), cases.indices.contains(index) else { exit(2) }
+        _ = NSApplication.shared
+        for (name, run) in [cases[index]] {
             let before = failures.count
             do { try await run() } catch { XCTFail("\(name): \(error)") }
             print("\(failures.count == before ? "PASS" : "FAIL") \(name)"); fflush(stdout)
+            failures.dropFirst(before).forEach { print($0) }; fflush(stdout)
         }
-        failures.forEach { print($0) }
-        print("\(cases.count) cases, \(failures.count) failures")
         exit(failures.isEmpty ? 0 : 1)
     }
 }

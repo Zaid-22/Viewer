@@ -2,6 +2,12 @@ import Foundation
 import SwiftData
 import Observation
 
+/// Store a UTF-16 character anchor instead of a pixel offset so text can reflow.
+struct TextReadingState: Codable, Equatable {
+    var character: Int
+    var progress: Double
+}
+
 struct PDFReadingState: Codable, Equatable {
     var page = 0
     var x: Double = 0

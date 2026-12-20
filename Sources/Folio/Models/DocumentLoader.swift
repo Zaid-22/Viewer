@@ -6,6 +6,7 @@ struct LoadedDocument: @unchecked Sendable {
     let pdf: PDFDocument?
     let rich: RichDocument?
     let rendered: RenderedText?
+    var pdfRevision: PDFFileRevision? = nil
 }
 enum DocumentLoader {
     static func load(url: URL, kind: DocumentKind, style: ReadingStyle) throws -> LoadedDocument {
@@ -15,8 +16,10 @@ enum DocumentLoader {
         guard values.isRegularFile == true else { throw ReaderError.invalid("Choose a regular document file.") }
         switch kind {
         case .pdf:
-            guard let pdf = PDFDocument(url: url), pdf.pageCount > 0 || pdf.isLocked else { throw ReaderError.invalid("The PDF is empty or damaged.") }
-            return LoadedDocument(pdf: pdf, rich: nil, rendered: nil)
+            // Keep a stable backing snapshot when the original is atomically replaced on Save.
+            let data = try Data(contentsOf: url)
+            guard let pdf = PDFDocument(data: data), pdf.pageCount > 0 || pdf.isLocked else { throw ReaderError.invalid("The PDF is empty or damaged.") }
+            return LoadedDocument(pdf: pdf, rich: nil, rendered: nil, pdfRevision: PDFFileRevision(data: data))
         case .markdown:
             guard (values.fileSize ?? 0) <= 16 * 1024 * 1024 else { throw ReaderError.tooLarge }
             let data = try Data(contentsOf: url, options: .mappedIfSafe)

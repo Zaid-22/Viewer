@@ -20,8 +20,18 @@ private final class ScopedFileAccess: @unchecked Sendable {
     @Published var text: TextReaderController?
     @Published var searchVisible = false
     @Published var query = ""
+    @Published var matchCase = false
+    @Published var markupVisible = false
+    var canRead: Bool { text != nil || pdf?.locked == false }
+    func toggleMarkup() {
+        markupVisible.toggle()
+        if !markupVisible { pdf?.annotationTool = .select }
+    }
+    func checkpoint() { pdf?.checkpoint(); text?.checkpoint() }
     @Published var searchRequestID = UUID()
     private var fileAccess: ScopedFileAccess?
+    private var writeAccess: ScopedFileAccess?
+    private(set) var writeURL: URL?
     private var task: Task<Void, Never>?
     private var forwarding: AnyCancellable?
     var title: String { url?.lastPathComponent ?? "New Tab" }
@@ -42,7 +52,7 @@ private final class ScopedFileAccess: @unchecked Sendable {
                 let loaded = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 guard let self, !Task.isCancelled else { return }
                 if let document = loaded.pdf {
-                    let reader = PDFReaderController(document: document, continuous: continuous)
+                    let reader = PDFReaderController(document: document, continuous: continuous, originalRevision: loaded.pdfRevision)
                     self.pdf = reader
                     self.forwarding = reader.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
                 } else if let rich = loaded.rich, let rendered = loaded.rendered {
@@ -61,10 +71,14 @@ private final class ScopedFileAccess: @unchecked Sendable {
     var matchIndex: Int { pdf?.matchIndex ?? text?.matchIndex ?? 0 }
     var searching: Bool { pdf?.searching ?? text?.searching ?? false }
     var zoomPercent: Int { pdf?.zoomPercent ?? text?.zoomPercent ?? 100 }
-    func search() { pdf?.search(query); text?.search(query) }
+    func search() { pdf?.search(query, matchCase: matchCase); text?.search(query, matchCase: matchCase) }
     func nextMatch(_ delta: Int = 1) { pdf?.nextMatch(delta); text?.nextMatch(delta) }
     func zoom(_ factor: Double) { pdf?.zoomBy(factor); text?.zoomBy(factor) }
     func resetZoom() { pdf?.fitPage(); text?.resetZoom() }
     func close() { task?.cancel(); pdf?.stop(); text?.stop(); forwarding = nil; pdf = nil; text = nil; releaseScope() }
-    private func releaseScope() { fileAccess = nil }
+    func retainWriteAccess(to url: URL) {
+        writeAccess = ScopedFileAccess(url)
+        writeURL = url
+    }
+    private func releaseScope() { fileAccess = nil; writeAccess = nil; writeURL = nil }
 }

@@ -6,7 +6,7 @@ struct FileBookmarks {
     var create: (URL) throws -> Data
     var resolve: (Data) throws -> (url: URL, stale: Bool)
     static let system = FileBookmarks(create: { url in
-        try url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
+        try url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
     }, resolve: { data in
         var stale = false
         let url = try URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale)
@@ -25,6 +25,7 @@ struct RecentDocument: Codable, Identifiable {
     var identifier: String?
     var readingState: PDFReadingState?
     var pageCount: Int?
+    var textState: TextReadingState?
 }
 
 @MainActor final class RecentDocuments: ObservableObject {
@@ -73,7 +74,9 @@ struct RecentDocument: Codable, Identifiable {
             guard let kind = DocumentKind(rawValue: e.kind) else { return nil }
             return RecentDocument(name: e.name, path: e.path, bookmark: e.accessBookmark, opened: e.opened,
                 pinned: e.pinned, kind: kind, identifier: e.identifier,
-                readingState: e.readingData.flatMap { try? JSONDecoder().decode(PDFReadingState.self, from: $0) }, pageCount: e.pageCount)
+                readingState: kind == .pdf ? e.readingData.flatMap { try? JSONDecoder().decode(PDFReadingState.self, from: $0) } : nil,
+                pageCount: e.pageCount,
+                textState: kind == .pdf ? nil : e.readingData.flatMap { try? JSONDecoder().decode(TextReadingState.self, from: $0) })
         }
     }
     private func save() {
@@ -89,6 +92,8 @@ struct RecentDocument: Codable, Identifiable {
         if old == nil { context.insert(entry) }
         // Explicit reauthorization retains the original history ID and reading position.
         for duplicate in all where duplicate.path == path && duplicate.identifier != entry.identifier { context.delete(duplicate) }
+        if entry.kind != kind.rawValue { entry.readingData = nil; entry.pageCount = 0 }
+        if entry.path != path { entry.accessBookmark = nil }
         entry.path = path; entry.name = url.lastPathComponent; entry.kind = kind.rawValue; entry.opened = .now
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -97,6 +102,20 @@ struct RecentDocument: Codable, Identifiable {
         save(); return entry.identifier
     }
     func update(_ id: String, state: PDFReadingState, pageCount: Int) {
+        guard let item = item(id: id), item.kind == .pdf,
+              item.readingState != state || item.pageCount != pageCount else { return }
+        storePosition(id, state: state, pageCount: pageCount)
+    }
+    func update(_ id: String, textState: TextReadingState) {
+        guard let item = item(id: id), item.kind != .pdf, item.textState != textState else { return }
+        storePosition(id, state: textState, pageCount: 0)
+    }
+    func markOpened(_ id: String) {
+        guard let entry = entries().first(where: { $0.identifier == id }) else { return }
+        entry.opened = .now
+        save()
+    }
+    private func storePosition(_ id: String, state: some Encodable, pageCount: Int) {
         guard let e = entries().first(where: { $0.identifier == id }), let data = try? JSONEncoder().encode(state),
               e.readingData != data || e.pageCount != pageCount else { return }
         e.readingData = data; e.pageCount = pageCount; save()
@@ -123,6 +142,7 @@ struct RecentDocument: Codable, Identifiable {
     }
     private func refreshAccess(_ item: RecentDocument, url: URL) {
         guard let entry = entries().first(where: { $0.identifier == item.id }) else { return }
+        if entry.path != url.standardizedFileURL.path { entry.accessBookmark = nil }
         entry.path = url.standardizedFileURL.path; entry.name = url.lastPathComponent
         do { entry.accessBookmark = try bookmarks.create(url) }
         catch { storageError = "This document can be opened now, but access could not be remembered. Select it with Locate File if asked again." }
@@ -131,5 +151,6 @@ struct RecentDocument: Codable, Identifiable {
     func item(id: String) -> RecentDocument? { items.first { $0.id == id } }
     func togglePin(_ item: RecentDocument) { if let e = entries().first(where: { $0.identifier == item.id }) { e.pinned.toggle(); save() } }
     func remove(_ item: RecentDocument) { if let e = entries().first(where: { $0.identifier == item.id }) { context?.delete(e); save() } }
+    func dismissError() { storageError = nil }
     func clearUnpinned() { for e in entries() where !e.pinned { context?.delete(e) }; save() }
 }

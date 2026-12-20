@@ -42,27 +42,38 @@ open build/Viewer.app
 
 The script builds Release by default, creates the app bundle, adds its icon and file associations, and ad-hoc signs it with sandbox entitlements. Use `./Scripts/build-app.sh debug` for a debug build. No dependencies are downloaded. `--disable-sandbox` in this script affects SwiftPM's build subprocess sandbox; the resulting application still has App Sandbox enabled.
 
+If SwiftPM cannot run `dsymutil` on a managed Mac, use the direct compiler option. It builds for the current Mac and uses the same signing and packaging steps.
+
+```sh
+VIEWER_COMPILER=swiftc ./Scripts/build-app.sh release
+./Scripts/verify-release.sh
+```
+
 To run the portable test runner:
 
 ```sh
 ./Scripts/test.sh
 ```
 
-This compiles and executes the same 49 test methods as the XCTest target using a small assertion adapter when XCTest is unavailable. On a full Xcode installation, `swift test` is also supported. The adapter is not a substitute for testing the signed app through Xcode.
+This compiles and executes the same 74 test methods as the XCTest target using a small assertion adapter when XCTest is unavailable. On a full Xcode installation, `swift test` is also supported. The portable harness runs each test in a separate process to isolate AppKit/PDFKit state. Its saving tests substitute the unavailable system file-coordination service while still performing real PDF serialization and atomic disk writes. Native XCTest uses the production coordinator. The adapter is not a substitute for testing the signed app through Xcode.
 
 ## Supported reading workflows
 
 | Format | Capabilities |
 | --- | --- |
-| PDF | PDFKit rendering; continuous or single-page display; page entry and previous/next controls; fit page/width; zoom; selectable/copyable text when permitted; asynchronous text search and highlighted matches; document outline navigation; password unlock; page thumbnails and bookmarks; four page layouts; pen, marker, eraser and text highlights; undo/redo; Save Annotated Copy |
+| PDF | PDFKit rendering; continuous or single-page display; page entry and previous/next controls; fit page/width; zoom; selectable/copyable text when permitted; asynchronous text search and highlighted matches; document outline navigation; password unlock; page thumbnails and bookmarks; four page layouts; pen, marker, eraser and text highlights; undo/redo; Save original and Save Annotated Copy |
 | Markdown | Headings and table of contents; paragraphs; bold, italic, inline code, strikethrough and web links; fenced code blocks; blockquotes; ordered/unordered lists with indentation; pipe tables; horizontal rules; optional raw source |
 | DOCX | Local OOXML parsing; headings and table of contents; paragraphs; bold/italic runs; lists; basic table grids; hyperlinks; embedded PNG/JPEG and other ImageIO-supported images; notices for simplified or omitted features |
 
-The Home dashboard opens at launch with Recent PDFs, Continue Reading, and Open PDF. Reading Mode hides tabs, the sidebar, annotation controls, and the status bar while keeping an exit control visible. Window Size provides Minimize, Maximize/Restore, and Full Screen alongside the native window buttons.
+Viewer opens to the Library. Search by file name or enclosing folder, filter by format or pinned status, and press Return to open the first result. List and grid layouts and your sort order persist between launches. The most recent document with a saved position appears once in Continue Reading. Other files are grouped into Pinned and Recent.
+
+Markdown and Word files reopen near the last visible line. Viewer stores a character position so text can wrap to a different window or font size. Switching to Markdown source keeps the rendered reading position separate.
+
+The PDF sidebar switches between pages, contents, bookmarks and recent files. You can remove a bookmark directly in the sidebar. Click the zoom percentage for presets or a fit mode. Reading Mode hides the tab strip, sidebar, navigation controls and status bar. The Markup button stays available in both modes. A dot on a tab indicates unsaved annotations.
 
 The app supports multiple tabs, retained per-tab reading positions, a resizable/optional sidebar, recent files, pinning from the sidebar context menu, and persisted reading preferences. Files are deduplicated by standardized URL when opened again.
 
-**Settings (⌘,)** provides System/Light/Dark appearance, system sans or serif fonts, text size, line spacing, the default PDF scrolling mode, and clearing unpinned recent files. PDFs keep their authored page colors; dark mode does not invert PDF content.
+The **Appearance** menu in the window toolbar switches between System, Light, and Dark immediately and remembers the choice. Native Markdown and Word readers follow the selected appearance. **Settings (⌘,)** also provides System/Light/Dark appearance, system sans or serif fonts, text size, line spacing, the default PDF scrolling mode, and clearing unpinned recent files. PDFs keep their authored page colors by default. **Appearance → Dark PDF pages** separately darkens PDF paper and lightens text, including in Reading Mode. The setting persists across launches and is also available under PDF View and Settings → PDF. It adjusts image, highlight, and ink colors on screen; saved and shared copies retain their original colors. Turn it off for color-critical documents.
 
 ## Keyboard shortcuts
 
@@ -71,19 +82,22 @@ The app supports multiple tabs, retained per-tab reading positions, a resizable/
 | ⌘O | Open one or more documents |
 | ⌘T | New empty tab |
 | ⌘W | Close current tab; keep an empty tab when the last document closes |
-| ⌘F | Focus Find in Document |
+| ⌘F | Search the Library or find text in the open document. Use Aa to match case. |
 | Return in Find / ⌘G | Next match |
 | ⇧⌘G | Previous match |
 | Escape in Find | Close Find and clear highlights |
 | ⌘+ or ⌘= | Zoom in / enlarge reading text |
 | ⌘− | Zoom out / reduce reading text |
 | ⌘0 | Fit PDF page / reset text zoom |
+| ⌘9 | Fit PDF width |
+| ⇧⌘M | Show or hide PDF Markup |
 | ⇧⌘] / ⇧⌘[ | Next / previous tab |
 | ⌃⌘S | Toggle sidebar |
 | ⇧⌘H | Home |
 | ⇧⌘R | Enter / exit Reading Mode |
 | ⌘D | Bookmark current PDF page |
 | ⌘Z / ⇧⌘Z | Undo / redo PDF annotations |
+| ⌘S | Save changes to the original PDF |
 | ⇧⌘S | Save Annotated Copy |
 | ⌘, | Settings |
 | ⌘C | Copy selected text, subject to PDF permissions |
@@ -131,7 +145,7 @@ See `TESTING.md` for observed results and the remaining manual release checklist
 
 ## Annotation and Apple Pencil behavior
 
-Select text normally, then use Highlight Selected Text. Pen draws solid ink; Marker draws translucent strokes and also works on scans. Colors and stroke widths are adjustable. Annotations are PDF-native and export through Save Copy, with undo/redo and unsaved-change prompts on tab close, window close, and quit. Originals are never automatically rewritten. PDF annotation permissions are respected.
+Open **Markup (⇧⌘M)** to display the drawing tools. Hiding Markup returns to text selection. Select text and use Highlight Selected Text to create a highlight. Pen draws solid ink; Marker draws translucent strokes and also works on scans. Ten one-click color swatches plus a custom color picker are available in normal and Reading Mode, with Fine, Medium, Bold, and Thick widths. Pen and Marker keep independent colors. Choosing a swatch while Select or Eraser is active switches back to Pen. Ink uses midpoint curves for smoother pointer tracking, with the same curve geometry in the preview and committed PDF annotation. Annotations are PDF-native, with undo/redo and unsaved-change prompts on tab close, window close, and quit. **Save (⌘S)** writes changes to the original PDF; **Save Annotated Copy (⇧⌘S)** preserves the original and writes a separate file. Originals are only rewritten when you choose Save. PDF annotation permissions are respected.
 
 Taps leave dots, and strokes include the final pointer position. Leaving and re-entering a page starts a separate segment. Drawing uses a temporary preview and commits one annotation on release; Escape cancels the current stroke. Each open document keeps its own stroke width.
 
@@ -141,7 +155,7 @@ This is a macOS app. Standard pointer drawing is compatible in principle with Ap
 
 ## History implementation
 
-`DocumentHistoryEntry` conforms explicitly to SwiftData's public `PersistentModel` protocol with Observation support. This is the equivalent storage plumbing normally generated by `@Model`, used here because the installed command-line toolchain lacks the SwiftData macro plugin. The app uses a local ModelContainer with CloudKit disabled. It checkpoints changed reading state once per second for visible PDF views, plus tab switches, Home, loss of window focus, close and quit. Unchanged checkpoints cause no database writes. A crash can lose the latest second of position changes; annotations still require Save Copy.
+`DocumentHistoryEntry` conforms explicitly to SwiftData's public `PersistentModel` protocol with Observation support. This is the equivalent storage plumbing normally generated by `@Model`, used here because the installed command-line toolchain lacks the SwiftData macro plugin. The app uses a local ModelContainer with CloudKit disabled. It checkpoints changed reading state once per second for visible PDF views, plus tab switches, Home, loss of window focus, close and quit. Unchanged checkpoints cause no database writes. A crash can lose the latest second of position changes; annotations still require Save or Save Copy.
 
 Missing or inaccessible files retain history and offer Locate File. Reauthorization updates the same history ID, preserves reading position, refreshes access bookmarks, and merges a duplicate path entry. Storage failures are shown on Home without resetting or deleting the history database.
 
@@ -154,3 +168,19 @@ Resume switches directly to an already-open document, preserving its live positi
 If **Restore Document Access** appears, choose **Locate File…**, select the same document, and click **Open**. The history ID, pins and reading position are retained. A genuinely moved or deleted file cannot be reopened until located or restored.
 
 The downloadable local build uses ad-hoc signing. Its code-signing identity changes when the app is rebuilt, so macOS may require access to be granted again after an update. A stable developer signing identity is required to validate persistent access across app updates; this release does not claim to eliminate that OS requirement. See RELEASE.md.
+
+## Quick Share
+
+Use the share icon in the reader toolbar, Continue Reading card, or document row to open the native macOS share picker. Available destinations depend on installed services, including AirDrop and compatible sharing extensions. This is macOS sharing, not a Google/Android Quick Share implementation.
+
+PDF, Markdown, and Word files are shared as private temporary copies. Sharing an open PDF includes visible edits even after Save Annotated Copy. It leaves the save status and original file unchanged. File copying runs off the main thread. Copies passed to the system remain temporarily available for clipboard and delayed extension reads; copies older than 24 hours are cleaned on the next share preparation. A missing or inaccessible history item offers Locate File.
+
+### Saving to the original PDF
+
+Use **Save** in the annotation bar or **⌘S** to update the opened PDF. Save Copy is under the adjacent menu and in the File menu. Closing an edited PDF offers Save, Cancel, Discard, and Save Copy.
+
+New file bookmarks retain the access macOS grants when opening a document. An older read-only grant may require the native Save panel once: keep the original filename to update it. A successful renewed grant is kept for the tab and recorded in history. File permission errors leave your edits unsaved.
+
+Saving coordinates with other macOS document apps and atomically replaces the original. Viewer compares a SHA-256 digest of the current file with the bytes originally loaded (or last saved). If another app changed it, Viewer offers Save Copy instead of overwriting that version. Reading uses a stable in-memory PDF snapshot so replacing the source cannot invalidate lazy page reads. Large PDFs therefore need memory for their source bytes in addition to PDFKit's rendering caches.
+
+The live pen uses a dedicated vector sublayer, separate from AppKit’s backing-store contents, at the window’s backing resolution, updating its pixel density when moved between Retina and standard displays without changing stroke widths or geometry. Pointer events publish the live path directly, without waiting for a view redraw. It remains visible until PDFKit acknowledges rendering the stroke area, including all intersecting tiles; starting another stroke preserves earlier pending strokes. Pointer-up no longer forces a full-view synchronous redraw. On-screen smoothness and translucent marker handoff still need verification on the target Mac.
