@@ -23,30 +23,60 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
 /// Only the short live tail changes as samples arrive; completed segments stay fixed.
 @MainActor final class SmoothInkPath {
     private let committed = NSBezierPath()
+    private var previous: NSPoint?
     private var last: NSPoint?
-    private var count = 0
+    private var control: NSPoint?
+    private let sampleRadius: CGFloat
 
-    func append(_ point: NSPoint, newSegment: Bool = false) {
-        if newSegment { finishSegment(); last = nil; count = 0 }
-        guard let previous = last else {
-            committed.move(to: point); last = point; count = 1; return
-        }
-        let midpoint = NSPoint(x: (previous.x + point.x) / 2, y: (previous.y + point.y) / 2)
-        let start = committed.currentPoint
-        committed.curve(to: midpoint,
-            controlPoint1: NSPoint(x: start.x + (previous.x - start.x) * 2 / 3, y: start.y + (previous.y - start.y) * 2 / 3),
-            controlPoint2: NSPoint(x: midpoint.x + (previous.x - midpoint.x) * 2 / 3, y: midpoint.y + (previous.y - midpoint.y) * 2 / 3))
-        last = point; count += 1
+    init(viewScale: CGFloat = 1) {
+        sampleRadius = 3 / viewScale
     }
 
-    private func finishSegment() {
+    func append(_ point: NSPoint, newSegment: Bool = false) {
+        if newSegment {
+            finishSegment(in: committed)
+            previous = nil
+            last = nil
+        }
+        defer { previous = last; last = point }
+        guard let last else {
+            committed.move(to: point)
+            control = point
+            return
+        }
+        guard let previous else { return }
+        // A slow diagonal can arrive as a staircase of whole-pixel pointer events.
+        // Smooth only closely spaced interior samples, leaving endpoints and fast
+        // movements untouched. The radius is measured in view points at any zoom.
+        var knot = last
+        if hypot(last.x - previous.x, last.y - previous.y) <= sampleRadius,
+           hypot(point.x - last.x, point.y - last.y) <= sampleRadius {
+            knot.x = (previous.x + 2 * last.x + point.x) / 4
+            knot.y = (previous.y + 2 * last.y + point.y) / 4
+        }
+        curve(toward: knot, in: committed)
+        control = knot
+    }
+
+    private func curve(toward point: NSPoint, in path: NSBezierPath) {
+        guard let control else { return }
+        let midpoint = NSPoint(x: (control.x + point.x) / 2, y: (control.y + point.y) / 2)
+        let start = path.currentPoint
+        path.curve(to: midpoint,
+            controlPoint1: NSPoint(x: start.x + (control.x - start.x) * 2 / 3, y: start.y + (control.y - start.y) * 2 / 3),
+            controlPoint2: NSPoint(x: midpoint.x + (control.x - midpoint.x) * 2 / 3, y: midpoint.y + (control.y - midpoint.y) * 2 / 3))
+    }
+
+    private func finishSegment(in path: NSBezierPath) {
         guard let last else { return }
-        committed.line(to: count == 1 ? NSPoint(x: last.x + 0.01, y: last.y) : last)
+        if previous != nil { curve(toward: last, in: path) }
+        path.line(to: previous == nil ? NSPoint(x: last.x + 0.01, y: last.y) : last)
     }
 
     var path: NSBezierPath {
         let result = committed.copy() as! NSBezierPath
-        if let last { result.line(to: count == 1 ? NSPoint(x: last.x + 0.01, y: last.y) : last) }
+        finishSegment(in: result)
+        result.flatness = 0.05
         result.lineCapStyle = .round; result.lineJoinStyle = .round
         return result
     }
@@ -87,17 +117,21 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
         CATransaction.begin(); CATransaction.setDisableActions(true)
         layer.shouldRasterize = false
         if strokeLayer.superlayer !== layer { layer.addSublayer(strokeLayer) }
-        // Keep vector ink out of AppKit's backing-store contents and draw it at the
-        // final display resolution. Coordinates and widths are always view points.
-        strokeLayer.frame = bounds
-        strokeLayer.contentsScale = scale
-        strokeLayer.rasterizationScale = scale
+        // Request two samples per display pixel on each axis. Limit a potential
+        // backing surface to the ink, keeping the path in unscaled view coordinates.
+        let path = geometry.path.cgPath
+        let padding = lineWidth / 2 + 1
+        let rect = path.isEmpty ? .zero : path.boundingBox.insetBy(dx: -padding, dy: -padding).integral
+        strokeLayer.bounds = rect
+        strokeLayer.position = CGPoint(x: rect.midX, y: rect.midY)
+        strokeLayer.contentsScale = scale * 2
+        strokeLayer.minificationFilter = .trilinear
         strokeLayer.shouldRasterize = false
         strokeLayer.fillColor = nil
         strokeLayer.strokeColor = color.cgColor
         strokeLayer.lineWidth = lineWidth
         strokeLayer.lineCap = .round; strokeLayer.lineJoin = .round
-        strokeLayer.path = geometry.path.cgPath
+        strokeLayer.path = path
         CATransaction.commit()
     }
 }
@@ -125,6 +159,7 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
     var onStroke: ((PDFPage, PDFAnnotation) -> Void)?
     var onErase: (([(PDFPage, PDFAnnotation)]) -> Void)?
     var onLayout: (() -> Void)?
+    var onMarkupZoom: ((CGFloat, NSPoint) -> Void)?
     var onCancelTool: (() -> Void)?
     private var strokePage: PDFPage?
     private var paths: [[NSPoint]] = []
@@ -132,6 +167,7 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
     private struct InkHandoff {
         let page: PDFPage
         let overlay: InkPreviewView
+        let submitted = ContinuousClock.now
         var unpainted: [CGRect]
     }
     private var handoffs: [UUID: InkHandoff] = [:]
@@ -140,19 +176,67 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
     private var activeWidth: CGFloat = 2.5
     private var erased: [(PDFPage, PDFAnnotation)] = []
     private var lastErasePoint: NSPoint?
-    override func layout() { super.layout(); onLayout?() }
-    override func drawPagePost(_ page: PDFPage, to context: CGContext) {
-        super.drawPagePost(page, to: context)
-        // A page draw is the acknowledgement, not mouse-up or an arbitrary timer.
-        // Capture only these strokes so an older render cannot remove a newer preview.
-        let completed = inkRendered(on: page, in: context.boundingBoxOfClipPath)
-        guard !completed.isEmpty else { return }
-        DispatchQueue.main.async { [weak self] in self?.finishInkHandoff(completed) }
+    override func layout() { super.layout(); onLayout?(); scheduleInkResolutionUpdate() }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        scheduleInkResolutionUpdate()
     }
-    func inkRendered(on page: PDFPage, in clip: CGRect) -> [UUID] {
+
+    // PDFKit draws page tiles at zoom × backing scale, but can leave annotation
+    // backing stores at 1× with nearest-neighbor magnification. Redraw those
+    // surfaces at display resolution, without changing PDF or thumbnail data.
+    private let inkSurfaces = NSHashTable<CALayer>.weakObjects()
+    private var resolutionUpdatePending = false
+    func scheduleInkResolutionUpdate() {
+        guard !resolutionUpdatePending else { return }
+        resolutionUpdatePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.resolutionUpdatePending = false
+            guard let root = self.documentView?.layer, let window = self.window else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.updateInkResolution(in: root, scale: max(1, self.scaleFactor * window.backingScaleFactor))
+            CATransaction.commit()
+        }
+    }
+
+    private func updateInkResolution(in layer: CALayer, scale: CGFloat) {
+        if let children = layer.sublayers, !children.isEmpty {
+            for child in children { updateInkResolution(in: child, scale: scale) }
+            return
+        }
+        // Only adjust independently drawn, nearest-filtered leaves. Leave
+        // ordinary page tiles, views and image layers alone.
+        guard layer.delegate == nil, !(layer is CATiledLayer), !(layer is CAShapeLayer),
+              !layer.bounds.isEmpty, layer.contents != nil,
+              layer.magnificationFilter == .nearest || inkSurfaces.contains(layer) else { return }
+        inkSurfaces.add(layer)
+        layer.magnificationFilter = .linear
+        // Avoid oversized backing stores for page-spanning marks at maximum zoom.
+        let target = min(scale, 8192 / max(layer.bounds.width, layer.bounds.height))
+        guard target >= 1, abs(layer.contentsScale - target) > 0.001 else { return }
+        layer.contentsScale = target
+        layer.setNeedsDisplay()
+    }
+    override func drawPagePost(_ page: PDFPage, to context: CGContext) {
+        let rendered = ContinuousClock.now
+        let clip = context.boundingBoxOfClipPath
+        super.drawPagePost(page, to: context)
+        // Process tile coverage and remove overlays together on the main queue.
+        // A delayed callback must never acknowledge a newer stroke.
+        DispatchQueue.main.async { [weak self, weak page] in
+            guard let self, let page else { return }
+            self.scheduleInkResolutionUpdate()
+            guard !self.handoffs.isEmpty else { return }
+            let completed = self.inkRendered(on: page, in: clip, at: rendered)
+            if !completed.isEmpty { self.finishInkHandoff(completed) }
+        }
+    }
+    func inkRendered(on page: PDFPage, in clip: CGRect, at rendered: ContinuousClock.Instant = .now) -> [UUID] {
         var completed: [UUID] = []
         for id in Array(handoffs.keys) {
-            guard var handoff = handoffs[id], handoff.page === page else { continue }
+            guard var handoff = handoffs[id], handoff.page === page, handoff.submitted <= rendered else { continue }
             // PDFKit can render a page in tiles. One tile must not retire the whole stroke.
             handoff.unpainted = handoff.unpainted.flatMap { Self.subtract(clip, from: $0) }
             handoffs[id] = handoff
@@ -192,7 +276,23 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
         super.resetCursorRects()
         if tool != .select { addCursorRect(visibleRect, cursor: .crosshair) }
     }
+    override func magnify(with event: NSEvent) {
+        guard tool != .select else { super.magnify(with: event); return }
+        zoomMarkup(by: 1 + event.magnification, at: convert(event.locationInWindow, from: nil))
+    }
+    private func zoomMarkup(by factor: CGFloat, at point: NSPoint) {
+        guard factor.isFinite, factor > 0, factor != 1, let onMarkupZoom else { return }
+        // Finish any pen input received before the gesture without drawing a
+        // line to the pinch's center or dropping the stroke on scale change.
+        if let page = strokePage, preview != nil { commitStroke(on: page) }
+        onMarkupZoom(factor, point)
+    }
     override func scrollWheel(with event: NSEvent) {
+        if tool != .select, event.modifierFlags.contains(.command) {
+            let delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.01 : 0.12)
+            zoomMarkup(by: exp(delta), at: convert(event.locationInWindow, from: nil))
+            return
+        }
         cancelStroke()
         if tool != .select, let scroll = documentView?.enclosingScrollView { scroll.scrollWheel(with: event) }
         else { super.scrollWheel(with: event) }
@@ -237,7 +337,10 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
         }
         // Mouse-up may be the only event after mouse-down, or extend the final drag sample.
         appendPoint(convert(convert(event.locationInWindow, from: nil), to: page), final: true)
-        let annotation = Self.ink(paths: paths, color: activeColor, width: activeWidth)
+        commitStroke(on: page)
+    }
+    private func commitStroke(on page: PDFPage) {
+        let annotation = Self.ink(paths: paths, color: activeColor, width: activeWidth, viewScale: scaleFactor)
         // Keep the exact live layer until this PDFView draws the updated page. Forcing
         // displayIfNeeded here blocks pointer events and still cannot flush PDFKit's tiles.
         if let annotation, let preview {
@@ -250,6 +353,7 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
             CATransaction.begin(); CATransaction.setDisableActions(true)
             page.addAnnotation(annotation)
             CATransaction.commit()
+            scheduleInkResolutionUpdate()
             onStroke?(page, annotation)
         } else { cancelStroke() }
     }
@@ -261,7 +365,8 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
         let last = startsNewPath ? nil : paths.last?.last
         if let last {
             let distance = hypot(point.x - last.x, point.y - last.y)
-            if distance < (final ? 0.001 : 0.5 / max(scaleFactor, 0.1)) { return }
+            let pixelsPerPoint = max(scaleFactor, 0.1) * (window?.backingScaleFactor ?? 1)
+            if distance < (final ? 0.001 : 0.25 / pixelsPerPoint) { return }
         }
         let position = preview.convert(convert(point, from: page), from: self)
         preview.geometry.append(position, newSegment: last == nil)
@@ -329,7 +434,7 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
     static func ink(points: [NSPoint], page: PDFPage, color: NSColor, width: CGFloat) -> PDFAnnotation? {
         ink(paths: [points], color: color, width: width)
     }
-    private static func ink(paths: [[NSPoint]], color: NSColor, width: CGFloat) -> PDFAnnotation? {
+    private static func ink(paths: [[NSPoint]], color: NSColor, width: CGFloat, viewScale: CGFloat = 1) -> PDFAnnotation? {
         let points = paths.flatMap { $0 }
         guard !points.isEmpty, width.isFinite, width > 0,
               points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
@@ -340,7 +445,7 @@ enum AnnotationTool: String, CaseIterable { case select = "Select", pen = "Pen",
         annotation.color = color
         let border = PDFBorder(); border.lineWidth = width; annotation.border = border
         for points in paths where !points.isEmpty {
-            let geometry = SmoothInkPath()
+            let geometry = SmoothInkPath(viewScale: viewScale)
             for point in points { geometry.append(NSPoint(x: point.x - bounds.minX, y: point.y - bounds.minY)) }
             annotation.add(geometry.path)
         }

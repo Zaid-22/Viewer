@@ -319,7 +319,7 @@ final class DocumentTests: XCTestCase {
         let shape = preview.strokeLayer
         XCTAssertFalse(preview.layer is CAShapeLayer)
         XCTAssertTrue(shape.superlayer === preview.layer)
-        XCTAssertEqual(shape.contentsScale, 2) // Correct before the first display frame.
+        XCTAssertEqual(shape.contentsScale, 4) // Twice the Retina pixel density before the first frame.
         preview.updateLayer()
         let path = try XCTUnwrap(shape.path)
         XCTAssertEqual(shape.lineWidth, 1.5)
@@ -327,8 +327,9 @@ final class DocumentTests: XCTestCase {
         for scale: CGFloat in [1, 2] {
             window.simulatedScale = scale
             preview.viewDidChangeBackingProperties()
-            XCTAssertEqual(shape.contentsScale, scale)
-            XCTAssertEqual(shape.rasterizationScale, scale)
+            XCTAssertEqual(shape.contentsScale, 2 * scale)
+            XCTAssertTrue(shape.frame.contains(path.boundingBox))
+            XCTAssertTrue(shape.frame.width < preview.bounds.width)
             XCTAssertTrue(preview.strokeLayer === shape)
             XCTAssertTrue(shape.path == path)
             XCTAssertEqual(shape.lineWidth, 1.5)
@@ -337,8 +338,49 @@ final class DocumentTests: XCTestCase {
         // A later layer update must also preserve Retina resolution.
         shape.contentsScale = 1
         preview.updateLayer()
-        XCTAssertEqual(shape.contentsScale, 2)
+        XCTAssertEqual(shape.contentsScale, 4)
         XCTAssertTrue(shape.path == path)
+    }
+
+    @MainActor func testFineInkSmoothsPixelStepsAtDifferentZoomLevels() throws {
+        // Each alternating sample is half a screen point above or below a straight line.
+        for zoom: CGFloat in [0.5, 1, 3] {
+            let stroke = SmoothInkPath(viewScale: zoom)
+            for i in 0...12 {
+                stroke.append(NSPoint(x: CGFloat(i) / zoom, y: (i.isMultiple(of: 2) ? 10.5 : 9.5) / zoom))
+            }
+            let path = stroke.path
+            XCTAssertEqual(path.currentPoint, NSPoint(x: 12 / zoom, y: 10.5 / zoom))
+            var points = [NSPoint](repeating: .zero, count: 3)
+            for i in 3...10 {
+                XCTAssertEqual(path.element(at: i, associatedPoints: &points), .cubicCurveTo)
+                XCTAssertTrue(points.allSatisfy { abs($0.y * zoom - 10) < 0.001 })
+            }
+        }
+    }
+
+    @MainActor func testPenAndMarkerRetainSubpixelSamplesAndOpacity() throws {
+        try withPenReader { reader, page, event in
+            reader.view.autoScales = false
+            reader.view.scaleFactor = 1.5
+            reader.view.layoutDocumentView()
+            for tool in [AnnotationTool.pen, .marker] {
+                reader.annotationTool = tool
+                let start = NSPoint(x: 220.125, y: 310.25)
+                let end = NSPoint(x: start.x + 0.25, y: start.y + 0.125)
+                reader.view.mouseDown(with: try event(.leftMouseDown, start))
+                let preview = try XCTUnwrap(reader.view.subviews.compactMap { $0 as? InkPreviewView }.first)
+                let dot = preview.strokeLayer.path
+                reader.view.mouseDragged(with: try event(.leftMouseDragged, end))
+                XCTAssertTrue(preview.strokeLayer.path != dot)
+                reader.view.mouseUp(with: try event(.leftMouseUp, end))
+                let annotation = try XCTUnwrap(page.annotations.last)
+                let path = try XCTUnwrap(annotation.paths?.first)
+                XCTAssertTrue(abs(path.currentPoint.x + annotation.bounds.minX - end.x) < 0.001)
+                XCTAssertTrue(abs(path.currentPoint.y + annotation.bounds.minY - end.y) < 0.001)
+                XCTAssertTrue(abs(annotation.color.alphaComponent - (tool == .marker ? 0.3 : 1)) < 0.001)
+            }
+        }
     }
 
     @MainActor func testPenRetainsVectorLayerUntilPageDrawAndDoesNotRepublishUnchangedState() throws {
@@ -385,10 +427,12 @@ final class DocumentTests: XCTestCase {
             XCTAssertTrue(first.superview === reader.view)
             let completed = reader.view.inkRendered(on: page, in: right)
             XCTAssertEqual(completed.count, 1)
+            let earlierFrame = ContinuousClock.now
             try stroke(400)
             let second = try XCTUnwrap(reader.view.subviews.compactMap { $0 as? InkPreviewView }.last)
             reader.view.finishInkHandoff(completed)
             XCTAssertNil(first.superview)
+            XCTAssertTrue(reader.view.inkRendered(on: page, in: bounds, at: earlierFrame).isEmpty)
             XCTAssertTrue(second.superview === reader.view)
             reader.view.finishInkHandoff(reader.view.inkRendered(on: page, in: bounds))
             XCTAssertNil(second.superview)
@@ -710,6 +754,87 @@ final class DocumentTests: XCTestCase {
         workspace.close(first.id); XCTAssertEqual(workspace.tabs.count, 1)
         workspace.close(workspace.tabs[0].id); XCTAssertNil(workspace.active?.url)
     }
+    @MainActor func testMagnifyWhileDrawingKeepsToolAnchorAndStroke() throws {
+        final class Pinch: NSEvent {
+            var center = NSPoint.zero
+            var delta: CGFloat = 0
+            override var type: NSEvent.EventType { .magnify }
+            override var magnification: CGFloat { delta }
+            override var locationInWindow: NSPoint { center }
+        }
+        try withPenReader { reader, page, event in
+            let view = reader.view
+            reader.setZoom(2)
+            let location = NSPoint(x: 230, y: 240)
+            let gesture = Pinch()
+            gesture.center = view.convert(location, to: nil)
+            for tool in [AnnotationTool.pen, .marker] {
+                reader.annotationTool = tool
+                let anchor = view.convert(location, to: page)
+                let end = NSPoint(x: anchor.x + 20, y: anchor.y + 10)
+                let initialCount = page.annotations.count
+                view.mouseDown(with: try event(.leftMouseDown, anchor))
+                view.mouseDragged(with: try event(.leftMouseDragged, end))
+                gesture.delta = 0.25
+                view.magnify(with: gesture)
+                XCTAssertEqual(view.scaleFactor, 2.5)
+                XCTAssertEqual(reader.fitMode, "custom")
+                XCTAssertEqual(reader.annotationTool, tool)
+                let zoomed = view.convert(anchor, from: page)
+                XCTAssertTrue(hypot(zoomed.x - location.x, zoomed.y - location.y) < 2, "Pinch moved the anchor to \(zoomed)")
+                view.mouseUp(with: try event(.leftMouseUp, end))
+                XCTAssertEqual(page.annotations.count, initialCount + 1)
+                gesture.delta = -0.2
+                view.magnify(with: gesture)
+                XCTAssertEqual(view.scaleFactor, 2)
+                XCTAssertEqual(view.tool, tool)
+                reader.undoAnnotation()
+                XCTAssertEqual(page.annotations.count, initialCount)
+            }
+        }
+    }
+
+    @MainActor func testCommittedInkUsesDisplayResolutionAfterZoomAndRedo() async throws {
+        let document = PDFDocument(), page = PDFPage()
+        page.setBounds(NSRect(x: 0, y: 0, width: 500, height: 600), for: .mediaBox)
+        document.insert(page, at: 0)
+        let reader = PDFReaderController(document: document, continuous: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 320),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = reader.view
+        window.orderBack(nil)
+        defer { window.orderOut(nil); reader.stop() }
+        reader.setZoom(2)
+        reader.view.layoutDocumentView()
+        let center = reader.view.convert(NSPoint(x: 270, y: 160), to: page)
+        let points = [NSPoint(x: center.x - 40, y: center.y - 8), NSPoint(x: center.x + 40, y: center.y + 8)]
+        reader.addInk(points: points, on: page, color: .blue, width: 2.5)
+        reader.addInk(points: points, on: page, color: .yellow.withAlphaComponent(0.3), width: 15)
+        let root = try XCTUnwrap(reader.view.documentView?.layer)
+        // Inspect the on-screen backing stores. PDFPage.draw bypasses them.
+        func surfaces(_ layer: CALayer) -> [CALayer] {
+            if layer.contents != nil, layer.bounds.width > 80, layer.bounds.width < 150,
+               layer.bounds.height < layer.bounds.width { return [layer] }
+            return (layer.sublayers ?? []).flatMap(surfaces)
+        }
+        for zoom in [2.0, 3.0, 1.5] {
+            reader.setZoom(zoom)
+            if zoom == 1.5 { reader.undoAnnotation(); reader.redoAnnotation() }
+            let expected = zoom * window.backingScaleFactor
+            for _ in 0..<50 {
+                try await Task.sleep(for: .milliseconds(20))
+                let layers = surfaces(root)
+                if layers.count == 2 && layers.allSatisfy({ $0.contentsScale >= expected && $0.magnificationFilter != .nearest }) { break }
+            }
+            let layers = surfaces(root)
+            XCTAssertEqual(layers.count, 2)
+            for layer in layers {
+                XCTAssertGreaterThanOrEqual(layer.contentsScale, expected)
+                XCTAssertFalse(layer.magnificationFilter == .nearest)
+            }
+        }
+    }
+
     @MainActor func testPDFNavigationAndZoom() throws {
         let pdf = try XCTUnwrap(PDFDocument(url: fixture("Outlined.pdf")))
         let reader = PDFReaderController(document: pdf, continuous: true)

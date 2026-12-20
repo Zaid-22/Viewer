@@ -30,6 +30,8 @@ func XCTUnwrap<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #lin
             ("FolderSearchAndTextProgress", { tests.testFolderSearchAndTextProgress() }),
             ("Live ink has visible antialiased pixels before pointer-up", { try tests.testLiveInkRendersBeforeMouseUpWithAntialiasedEdges() }),
             ("Pen preview follows Retina scale without changing geometry", { try tests.testInkPreviewTracksRetinaScaleWithoutChangingStrokeGeometry() }),
+            ("Fine ink smooths pixel steps at different zoom levels", { try tests.testFineInkSmoothsPixelStepsAtDifferentZoomLevels() }),
+            ("Pen and marker retain subpixel samples and opacity", { try tests.testPenAndMarkerRetainSubpixelSamplesAndOpacity() }),
             ("Save original repeatedly and undo from the saved state", { try tests.testSaveOriginalRoundTripAndUndoAfterRepeatedSaves() }),
             ("External PDF changes are preserved with edits still unsaved", { try tests.testOriginalSaveRejectsExternalChangesAndKeepsEdits() }),
             ("Failed original saves retain edits and do not recreate missing files", { try tests.testOriginalSaveFailureDoesNotClearDirtyStateOrRecreateMissingFile() }),
@@ -91,7 +93,9 @@ func XCTUnwrap<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #lin
             ("Eraser cancellation and empty clicks", { try tests.testEraserCancellationAndEmptyClick() }),
             ("Eraser highlights, rotation, and export", { try tests.testEraserExistingHighlightsExportAndRotation() }),
             ("Eraser reopened ink geometry", { try tests.testEraserWorksOnReopenedInk() }),
-            ("PDF navigation and zoom", { try tests.testPDFNavigationAndZoom() })
+            ("PDF navigation and zoom", { try tests.testPDFNavigationAndZoom() }),
+            ("Pinch during markup preserves tool, anchor and stroke", { try tests.testMagnifyWhileDrawingKeepsToolAnchorAndStroke() }),
+            ("Committed ink tracks display scale after zoom and redo", { try await tests.testCommittedInkUsesDisplayResolutionAfterZoomAndRedo() })
         ]
         // Isolate AppKit/PDFKit run-loop and tile state between cases. In restricted
         // command-line sessions, a deferred GPU tile teardown can crash the next test.

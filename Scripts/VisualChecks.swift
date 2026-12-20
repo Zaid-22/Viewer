@@ -46,6 +46,7 @@ import CoreImage
                 home.cacheDisplay(in: home.bounds, to: bitmap)
                 try bitmap.representation(using: .png, properties: [:])!.write(to: destination.appendingPathComponent(grid ? "home-grid.png" : empty ? (dark ? "home-empty-dark.png" : "home-empty.png") : width == 780 ? "home-compact.png" : dark ? "home-dark.png" : "home-light.png"))
             }
+            pdfReader.annotationTool = grid ? .pen : .eraser
             let toolbar = NSHostingView(rootView: AnnotationToolbar(reader: pdfReader, workspace: workspace)
                 .environment(\.colorScheme, dark ? .dark : .light)
                 .background(dark ? Color(red: 0.12, green: 0.12, blue: 0.13) : Color.white))
@@ -56,7 +57,8 @@ import CoreImage
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
             if let bitmap = toolbar.bitmapImageRepForCachingDisplay(in: toolbar.bounds) {
                 toolbar.cacheDisplay(in: toolbar.bounds, to: bitmap)
-                try bitmap.representation(using: .png, properties: [:])!.write(to: destination.appendingPathComponent(width == 780 ? "eraser-compact.png" : dark ? "eraser-dark.png" : "eraser-light.png"))
+                let name = grid ? "pen-toolbar.png" : width == 780 ? "eraser-compact.png" : dark ? "eraser-dark.png" : "eraser-light.png"
+                try bitmap.representation(using: .png, properties: [:])!.write(to: destination.appendingPathComponent(name))
             }
         }
         if CommandLine.arguments.contains("--chrome-only") { return }
@@ -75,35 +77,34 @@ import CoreImage
             NSEvent.mouseEvent(with: type, location: inkReader.view.convert(inkReader.view.convert(point, from: inkPage), to: nil), modifierFlags: [], timestamp: 0, windowNumber: inkWindow.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
         }
         let samples = (0...60).map { NSPoint(x: 50 + Double($0) * 5, y: 150 + sin(Double($0) / 6) * 55) }
-        inkReader.view.mouseDown(with: event(.leftMouseDown, point: samples[0]))
-        for sample in samples.dropFirst() { inkReader.view.mouseDragged(with: event(.leftMouseDragged, point: sample)) }
-        for committed in [false, true] {
-            if committed { inkReader.view.mouseUp(with: event(.leftMouseUp, point: samples.last!)) }
-            if committed {
-                // PDFKit's tile surfaces are not captured reliably by offscreen NSView caching.
-                // Render its committed page through PDFKit into the same viewport instead.
+        for tool in [AnnotationTool.pen, .marker] {
+            inkReader.annotationTool = tool
+            inkReader.view.mouseDown(with: event(.leftMouseDown, point: samples[0]))
+            for sample in samples.dropFirst() { inkReader.view.mouseDragged(with: event(.leftMouseDragged, point: sample)) }
+            for committed in [false, true] {
                 let image = NSImage(size: inkReader.view.bounds.size)
                 image.lockFocus()
                 NSColor.white.setFill(); inkReader.view.bounds.fill()
-                let pageRect = inkReader.view.convert(inkPage.bounds(for: .mediaBox), from: inkPage)
-                inkPage.thumbnail(of: pageRect.size, for: .mediaBox).draw(in: pageRect)
-                image.unlockFocus()
-                let bitmap = NSBitmapImageRep(data: image.tiffRepresentation!)!
-                try bitmap.representation(using: .png, properties: [:])!.write(to: destination.appendingPathComponent("pen-committed.png"))
-                continue
-            }
-            if let preview = inkReader.view.subviews.compactMap({ $0 as? InkPreviewView }).first {
-                let image = NSImage(size: inkReader.view.bounds.size)
-                image.lockFocus()
-                NSColor.white.setFill(); inkReader.view.bounds.fill()
-                if let context = NSGraphicsContext.current?.cgContext {
+                let context = NSGraphicsContext.current!.cgContext
+                if committed {
+                    inkReader.view.mouseUp(with: event(.leftMouseUp, point: samples.last!))
+                    // Draw the reopened PDF at the same backing scale as the preview.
+                    // A page thumbnail would introduce a second, lower resolution raster.
+                    let saved = PDFDocument(data: inkDocument.dataRepresentation()!)!
+                    let pageRect = inkReader.view.convert(inkPage.bounds(for: .mediaBox), from: inkPage)
+                    context.translateBy(x: pageRect.minX, y: pageRect.minY)
+                    context.scaleBy(x: inkReader.view.scaleFactor, y: inkReader.view.scaleFactor)
+                    saved.page(at: 0)!.draw(with: .mediaBox, to: context)
+                } else if let preview = inkReader.view.subviews.compactMap({ $0 as? InkPreviewView }).first {
                     context.translateBy(x: preview.frame.minX, y: preview.frame.minY)
                     preview.layer?.render(in: context)
                 }
                 image.unlockFocus()
                 let bitmap = NSBitmapImageRep(data: image.tiffRepresentation!)!
-                try bitmap.representation(using: .png, properties: [:])!.write(to: destination.appendingPathComponent("pen-preview.png"))
+                let name = tool.rawValue.lowercased() + (committed ? "-committed.png" : "-preview.png")
+                try bitmap.representation(using: .png, properties: [:])!.write(to: destination.appendingPathComponent(name))
             }
+            inkReader.undoAnnotation()
         }
         // Inspect PDF night colors using the exact compositor filters used by the reader.
         let nightDocument = PDFDocument(url: root.appendingPathComponent("Fixtures/Searchable.pdf"))!

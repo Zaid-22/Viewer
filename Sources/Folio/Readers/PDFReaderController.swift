@@ -64,6 +64,7 @@ struct PDFOutlineItem: Identifiable {
         view.onStroke = { [weak self] page, annotation in self?.recordAnnotations([(page, annotation)]) }
         view.onErase = { [weak self] annotations in self?.recordAnnotations(annotations, removing: true) }
         view.onCancelTool = { [weak self] in self?.annotationTool = .select }
+        view.onMarkupZoom = { [weak self] factor, point in self?.zoomMarkup(by: factor, at: point) }
         view.onLayout = { [weak self] in self?.restoreIfReady() }
         checkpointTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { guard let self, self.view.window != nil else { return }; self.checkpoint() }
@@ -80,7 +81,15 @@ struct PDFOutlineItem: Identifiable {
             MainActor.assumeIsolated { self?.updatePage() }
         })
         observations.append(NotificationCenter.default.addObserver(forName: .PDFViewScaleChanged, object: view, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { guard let self else { return }; self.view.cancelStroke(); self.zoomPercent = Int(self.view.scaleFactor * 100) }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.view.cancelStroke()
+                self.view.scheduleInkResolutionUpdate()
+                self.zoomPercent = Int(self.view.scaleFactor * 100)
+            }
+        })
+        observations.append(NotificationCenter.default.addObserver(forName: .PDFViewVisiblePagesChanged, object: view, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.view.scheduleInkResolutionUpdate() }
         })
         view.postsFrameChangedNotifications = true
         observations.append(NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: view, queue: .main) { [weak self] _ in
@@ -119,6 +128,20 @@ struct PDFOutlineItem: Identifiable {
         if fitMode == "width" { fitWidth() }
     }
     func zoomBy(_ factor: Double) { setZoom(view.scaleFactor * factor) }
+    private func zoomMarkup(by factor: CGFloat, at location: NSPoint) {
+        guard let page = view.page(for: location, nearest: true),
+              let scroll = view.documentView?.enclosingScrollView else { return }
+        let anchor = view.convert(location, to: page)
+        zoomBy(factor)
+        // The clip view is in scaled document coordinates and may be flipped.
+        // Measure both positions in its new coordinate system after the zoom.
+        let clip = scroll.contentView
+        let actual = clip.convert(view.convert(anchor, from: page), from: view)
+        let desired = clip.convert(location, from: view)
+        let origin = clip.bounds.origin
+        clip.scroll(to: NSPoint(x: origin.x + actual.x - desired.x, y: origin.y + actual.y - desired.y))
+        scroll.reflectScrolledClipView(clip)
+    }
     func setZoom(_ scale: Double) {
         guard scale.isFinite else { return }
         view.cancelStroke()
@@ -272,6 +295,7 @@ struct PDFOutlineItem: Identifiable {
         }
     }
     private func annotationChanged() {
+        view.scheduleInkResolutionUpdate()
         let dirty = changedAnnotations != savedAnnotations
         let undoable = !undoAnnotations.isEmpty, redoable = !redoAnnotations.isEmpty
         // Subsequent strokes normally leave these three flags unchanged. Avoid rebuilding
